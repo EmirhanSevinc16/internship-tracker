@@ -90,6 +90,8 @@ class DBManager:
                     raw_metadata_json TEXT NOT NULL DEFAULT '{}',
                     match_score REAL NULL,
                     match_reason TEXT NULL,
+                    top_positive TEXT NULL,
+                    top_negative TEXT NULL,
                     rejection_reason TEXT NULL,
                     status TEXT NOT NULL DEFAULT 'UNSCORED',
                     first_seen_at TEXT NOT NULL,
@@ -129,6 +131,16 @@ class DBManager:
                 );
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            for col_name, col_def in (
+                ("top_positive", "TEXT NULL"),
+                ("top_negative", "TEXT NULL"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
 
     def add_to_blacklist(self, company_name: str, reason: str = "") -> None:
         """Add a company to company_blacklist using its normalized name."""
@@ -327,6 +339,44 @@ class DBManager:
                 """,
                 (job_id, old_status, new_status, note or rejection_reason, utc_now_iso()),
             )
+
+    def update_score(
+        self,
+        job_id: int,
+        score: float,
+        top_positive: str,
+        top_negative: str,
+        reason: str,
+    ) -> None:
+        """
+        Persist match_score, top_positive, top_negative, and match_reason.
+        Transitions UNSCORED jobs to NEW (blacklisted jobs remain BLACKLISTED).
+        """
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"Ilan bulunamadi: id={job_id}")
+
+            old_status = row["status"]
+            new_status = "NEW" if old_status == "UNSCORED" else old_status
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET match_score = ?, top_positive = ?, top_negative = ?, match_reason = ?, status = ?
+                WHERE id = ?
+                """,
+                (score, top_positive, top_negative, reason, new_status, job_id),
+            )
+
+            if new_status != old_status:
+                conn.execute(
+                    """
+                    INSERT INTO application_logs (job_id, old_status, new_status, note, changed_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (job_id, old_status, new_status, f"Agent2 Skorladi: {score}", utc_now_iso()),
+                )
 
     def update_job_score(
         self,

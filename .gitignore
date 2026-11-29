@@ -4,6 +4,11 @@ service_account.json
 credentials.json
 .env
 
+# Personal profile, rubric, and boycott lists
+profile/master_profile.md
+profile/scoring_rubric.md
+profile/boycott_list.md
+
 # SQLite databases & WAL sidecar files
 data/*.db
 data/*.db-wal

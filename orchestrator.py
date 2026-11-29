@@ -12,6 +12,7 @@ import json
 import sys
 from typing import Any, Callable
 
+from agents.scorer_agent import run_scorer
 from core.db_manager import DBManager, utc_now_iso
 from scrapers.kariyernet.kariyernet_taslak import fetch_jobs as fetch_kariyernet
 from scrapers.linkedin.linkedin_taslak import fetch_jobs as fetch_linkedin
@@ -103,6 +104,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Google Drive pull/push senkronizasyonunu atla (sadece lokalde calis).",
     )
+    parser.add_argument(
+        "--skip-score",
+        action="store_true",
+        help="Agent 2 AI puanlama asamasini atla.",
+    )
     return parser.parse_args()
 
 
@@ -110,7 +116,7 @@ def main() -> None:
     args = parse_args()
 
     if not args.no_sync:
-        print("[ORCHESTRATOR] Adim 1/3: Google Drive'dan veritabani cekiliyor (Pull)...")
+        print("[ORCHESTRATOR] Adim 1/4: Google Drive'dan veritabani cekiliyor (Pull)...")
         pull_db(DB_PATH)
     else:
         print("[ORCHESTRATOR] --no-sync aktif: Drive Pull atlandi.")
@@ -122,8 +128,18 @@ def main() -> None:
         ("Youthall", fetch_youthall),
     ]
 
-    print("[ORCHESTRATOR] Adim 2/3: Scraper'lar calistiriliyor (Process)...")
+    print("[ORCHESTRATOR] Adim 2/4: Scraper'lar calistiriliyor (Process)...")
     summaries = [run_platform(db, name, fn) for name, fn in pipelines]
+
+    if not args.skip_score:
+        print("\n[ORCHESTRATOR] Adim 3/4: Agent 2 ile yeni UNSCORED ilanlar puanlaniyor (Score)...")
+        try:
+            run_scorer(db_path=DB_PATH)
+        except Exception as exc:
+            print(f"[HATA] Agent 2 puanlama asamasinda hata: {type(exc).__name__}: {exc}")
+    else:
+        print("\n[ORCHESTRATOR] --skip-score aktif: Agent 2 puanlama atlandi.")
+
     all_jobs = db.list_jobs()
 
     print("\n" + "=" * 70)
@@ -152,7 +168,7 @@ def main() -> None:
             )
 
     if not args.no_sync:
-        print("\n[ORCHESTRATOR] Adim 3/3: Guncel veritabani Google Drive'a yukleniyor (Push)...")
+        print("\n[ORCHESTRATOR] Adim 4/4: Guncel veritabani Google Drive'a yukleniyor (Push)...")
         push_db(DB_PATH)
     else:
         print("\n[ORCHESTRATOR] --no-sync aktif: Drive Push atlandi.")
