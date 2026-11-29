@@ -1,0 +1,392 @@
+"""
+SQLite database manager for central internship tracking (`internship_tracker.db`).
+Handles schema initialization (WAL + foreign keys), blacklist checks,
+cross-platform upsert/merge via deduplicator, status transitions, and audit logs.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from core.deduplicator import find_matching_job, merge_job_fields
+from core.normalizer import (
+    clean_whitespace,
+    make_dedup_key,
+    normalize_company,
+    normalize_title,
+    standardize_date,
+    standardize_employment_type,
+    standardize_work_model,
+)
+
+VALID_STATUSES = {
+    "UNSCORED",
+    "NEW",
+    "SAVED",
+    "APPLIED",
+    "INTERVIEW",
+    "OFFER",
+    "REJECTED",
+    "BLACKLISTED",
+    "EXPIRED",
+}
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+class DBManager:
+    """Manages SQLite connections, schema lifecycle, and job persistence."""
+
+    def __init__(self, db_path: str | Path = "data/internship_tracker.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.init_schema()
+
+    @contextmanager
+    def get_connection(self) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite connection with WAL mode and foreign keys, committing and closing on exit."""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self) -> None:
+        """Create tables and indexes if they do not exist."""
+        with self.get_connection() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dedup_key TEXT UNIQUE NOT NULL,
+                    title TEXT NOT NULL,
+                    company TEXT NOT NULL,
+                    norm_company TEXT NOT NULL,
+                    norm_title TEXT NOT NULL,
+                    location TEXT DEFAULT '',
+                    work_model TEXT DEFAULT 'Unknown',
+                    employment_type TEXT DEFAULT 'Unknown',
+                    description TEXT NULL,
+                    short_description TEXT NULL,
+                    posted_at TEXT NULL,
+                    deadline TEXT NULL,
+                    platforms_json TEXT NOT NULL,
+                    urls_json TEXT NOT NULL,
+                    raw_metadata_json TEXT NOT NULL DEFAULT '{}',
+                    match_score REAL NULL,
+                    match_reason TEXT NULL,
+                    rejection_reason TEXT NULL,
+                    status TEXT NOT NULL DEFAULT 'UNSCORED',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+                CREATE INDEX IF NOT EXISTS idx_jobs_norm_company ON jobs(norm_company);
+                CREATE INDEX IF NOT EXISTS idx_jobs_last_seen ON jobs(last_seen_at);
+
+                CREATE TABLE IF NOT EXISTS company_blacklist (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    norm_company TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL,
+                    reason TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS application_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    old_status TEXT NULL,
+                    new_status TEXT NOT NULL,
+                    note TEXT NULL,
+                    changed_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS scrape_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NULL,
+                    raw_count INTEGER DEFAULT 0,
+                    inserted_count INTEGER DEFAULT 0,
+                    merged_count INTEGER DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'RUNNING'
+                );
+                """
+            )
+
+    def add_to_blacklist(self, company_name: str, reason: str = "") -> None:
+        """Add a company to company_blacklist using its normalized name."""
+        norm = normalize_company(company_name)
+        if not norm:
+            raise ValueError("Gecerli bir sirket adi girilmelidir.")
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO company_blacklist (norm_company, display_name, reason, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(norm_company) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    reason = excluded.reason
+                """,
+                (norm, clean_whitespace(company_name), reason, utc_now_iso()),
+            )
+
+    def is_blacklisted(self, norm_company: str) -> bool:
+        """Return True if normalized company name is in company_blacklist."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM company_blacklist WHERE norm_company = ?",
+                (norm_company,),
+            ).fetchone()
+            return row is not None
+
+    def _prepare_canonical_job(self, raw_job: dict[str, Any]) -> dict[str, Any]:
+        """Normalize incoming scraper dict into canonical fields."""
+        title = clean_whitespace(raw_job.get("title", ""))
+        company = clean_whitespace(raw_job.get("company", ""))
+        norm_comp = normalize_company(company)
+        norm_tit = normalize_title(title)
+        dedup_key = make_dedup_key(norm_comp, norm_tit)
+
+        location = clean_whitespace(raw_job.get("location", ""))
+        work_model = standardize_work_model(
+            raw_job.get("work_model"),
+            raw_location=location,
+            is_remote=raw_job.get("is_remote"),
+        )
+        employment_type = standardize_employment_type(raw_job.get("employment_type"))
+
+        description = raw_job.get("description")
+        if description is not None:
+            description = str(description).strip() or None
+
+        short_desc = raw_job.get("short_description") or raw_job.get("short_desc")
+        if short_desc is not None:
+            short_desc = clean_whitespace(str(short_desc)) or None
+
+        return {
+            "dedup_key": dedup_key,
+            "title": title,
+            "company": company,
+            "norm_company": norm_comp,
+            "norm_title": norm_tit,
+            "location": location,
+            "work_model": work_model,
+            "employment_type": employment_type,
+            "description": description,
+            "short_description": short_desc,
+            "posted_at": standardize_date(raw_job.get("posted_at") or raw_job.get("date_posted")),
+            "deadline": standardize_date(raw_job.get("deadline")),
+            "platform": clean_whitespace(raw_job.get("platform", "")),
+            "url": (raw_job.get("url") or raw_job.get("job_url") or "").strip(),
+            "raw_metadata": raw_job.get("raw_metadata") or {},
+        }
+
+    def upsert_job(self, raw_job: dict[str, Any]) -> tuple[int, str]:
+        """
+        Insert a new job or merge into an existing cross-platform match.
+        Returns (job_id, action) where action is 'inserted' or 'merged'.
+        """
+        job = self._prepare_canonical_job(raw_job)
+        now_iso = utc_now_iso()
+
+        with self.get_connection() as conn:
+            existing = find_matching_job(
+                conn=conn,
+                url=job["url"],
+                dedup_key=job["dedup_key"],
+                norm_company=job["norm_company"],
+                norm_title=job["norm_title"],
+            )
+
+            if existing is not None:
+                merged = merge_job_fields(existing, job, now_iso)
+                conn.execute(
+                    """
+                    UPDATE jobs SET
+                        location = ?,
+                        work_model = ?,
+                        employment_type = ?,
+                        description = ?,
+                        short_description = ?,
+                        posted_at = ?,
+                        deadline = ?,
+                        platforms_json = ?,
+                        urls_json = ?,
+                        raw_metadata_json = ?,
+                        last_seen_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        merged["location"],
+                        merged["work_model"],
+                        merged["employment_type"],
+                        merged["description"],
+                        merged["short_description"],
+                        merged["posted_at"],
+                        merged["deadline"],
+                        merged["platforms_json"],
+                        merged["urls_json"],
+                        merged["raw_metadata_json"],
+                        merged["last_seen_at"],
+                        existing["id"],
+                    ),
+                )
+                return int(existing["id"]), "merged"
+
+            blacklisted = conn.execute(
+                "SELECT 1 FROM company_blacklist WHERE norm_company = ?",
+                (job["norm_company"],),
+            ).fetchone()
+            initial_status = "BLACKLISTED" if blacklisted else "UNSCORED"
+
+            platforms = [job["platform"]] if job["platform"] else []
+            urls = {job["platform"]: job["url"]} if (job["platform"] and job["url"]) else {}
+
+            cursor = conn.execute(
+                """
+                INSERT INTO jobs (
+                    dedup_key, title, company, norm_company, norm_title,
+                    location, work_model, employment_type,
+                    description, short_description, posted_at, deadline,
+                    platforms_json, urls_json, raw_metadata_json,
+                    status, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job["dedup_key"],
+                    job["title"],
+                    job["company"],
+                    job["norm_company"],
+                    job["norm_title"],
+                    job["location"],
+                    job["work_model"],
+                    job["employment_type"],
+                    job["description"],
+                    job["short_description"],
+                    job["posted_at"],
+                    job["deadline"],
+                    json.dumps(platforms, ensure_ascii=False),
+                    json.dumps(urls, ensure_ascii=False),
+                    json.dumps(job["raw_metadata"], ensure_ascii=False),
+                    initial_status,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            return int(cursor.lastrowid), "inserted"
+
+    def update_job_status(
+        self,
+        job_id: int,
+        new_status: str,
+        rejection_reason: str | None = None,
+        note: str | None = None,
+    ) -> None:
+        """Update job status, optionally record rejection_reason, and append to application_logs."""
+        if new_status not in VALID_STATUSES:
+            raise ValueError(f"Gecersiz status: {new_status}")
+
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"Ilan bulunamadi: id={job_id}")
+
+            old_status = row["status"]
+            if rejection_reason is not None:
+                conn.execute(
+                    "UPDATE jobs SET status = ?, rejection_reason = ? WHERE id = ?",
+                    (new_status, rejection_reason, job_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE jobs SET status = ? WHERE id = ?",
+                    (new_status, job_id),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO application_logs (job_id, old_status, new_status, note, changed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (job_id, old_status, new_status, note or rejection_reason, utc_now_iso()),
+            )
+
+    def update_job_score(
+        self,
+        job_id: int,
+        score: float,
+        reason: str | None = None,
+    ) -> None:
+        """
+        Persist match_score and match_reason.
+        Transitions UNSCORED jobs to NEW (all scored non-blacklisted jobs remain visible).
+        """
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"Ilan bulunamadi: id={job_id}")
+
+            old_status = row["status"]
+            new_status = "NEW" if old_status == "UNSCORED" else old_status
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET match_score = ?, match_reason = ?, status = ?
+                WHERE id = ?
+                """,
+                (score, reason, new_status, job_id),
+            )
+
+            if new_status != old_status:
+                conn.execute(
+                    """
+                    INSERT INTO application_logs (job_id, old_status, new_status, note, changed_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (job_id, old_status, new_status, f"Skorlandi: {score}", utc_now_iso()),
+                )
+
+    def get_job_by_id(self, job_id: int) -> dict[str, Any] | None:
+        """Fetch a single job row as a dict."""
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_jobs(self, status: str | None = None) -> list[dict[str, Any]]:
+        """List jobs optionally filtered by status, ordered by match_score DESC."""
+        with self.get_connection() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE status = ?
+                    ORDER BY match_score DESC NULLS LAST, last_seen_at DESC
+                    """,
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    ORDER BY match_score DESC NULLS LAST, last_seen_at DESC
+                    """
+                ).fetchall()
+            return [dict(r) for r in rows]

@@ -1,0 +1,19 @@
+# Google Service Account credentials & sensitive configs
+*internship-tracker-*.json
+service_account.json
+credentials.json
+.env
+
+# SQLite databases & WAL sidecar files
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db.tmp
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/

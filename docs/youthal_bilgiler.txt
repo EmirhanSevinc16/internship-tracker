@@ -1,0 +1,48 @@
+url = https://www.youthall.com/tr/is-ilanlari/stajyer/?page=1
+is_baslıgı = <h5>Proje Yönetici Yardımcısı</h5>
+konum =<div class="jobs-tag">
+                                <i class="fas fa-map-marker-alt"></i>
+                                                                                                        
+                                                                        İstanbul
+
+                                                                                                                                    </div>
+detay_link = <a href="https://www.youthall.com/tr/nybexcellence/proje-yonetici-yardimcisi_13/">
+
+                <div class="jobs-cover">
+                    <img loading="lazy" decoding="async" src="https://cdn.youthall.com/media/images/internship/image/r_6aff5be196eca8.20482094_20261119232817_244ea670.jpg" alt="New York Business Excellence - Proje Yönetici Yardımcısı">
+                </div>
+
+                <div class="jobs-body">
+                    <div class="jobs-content">
+
+                        <div class="jobs-content-header">
+                            <img loading="lazy" decoding="async" src="https://cdn.youthall.com/media/images/company/image/1516_20250110172954.jpg" class="jobs-content-logo" alt="New York Business Excellence logo">
+                            <div class="jobs-content-title">
+                                <h5>Proje Yönetici Yardımcısı</h5>
+                            </div>
+                        </div>
+
+                        <div class="jobs-content-desc">
+                            PROJE YÖNETİCİSİ YARDIMCISI ARIYORUZ Global Bir Projede Yerini Al — Yılı Etkiyle Bitir, Yeni Yıla…
+                        </div>
+                        <div class="jobs-content-divider"></div>
+
+                        <div class="jobs-content-bottom">
+                            <div class="jobs-tag">
+                                <i class="fas fa-briefcase"></i> Stajyer
+                            </div>
+                            <div class="jobs-tag">
+                                <i class="far fa-clock"></i> 02.12.2026
+                            </div>
+                            <div class="jobs-tag">
+                                <i class="fas fa-map-marker-alt"></i>
+                                                                                                        
+                                                                        İstanbul
+
+                                                                                                                                    </div>
+                        </div>
+
+                    </div>
+                </div>
+
+            </a>                                                                                                                                    
