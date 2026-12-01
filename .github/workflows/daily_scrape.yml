@@ -2,9 +2,13 @@ name: Daily Internship Scrape
 
 on:
   schedule:
-    # 06:00 UTC = 09:00 Istanbul (TRT, UTC+3)
-    - cron: '0 6 * * *'
+    # 01:37 UTC = 04:37 Istanbul (TRT, UTC+3)
+    - cron: '37 1 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: daily-internship-scrape
+  cancel-in-progress: false
 
 jobs:
   scrape-and-sync:
