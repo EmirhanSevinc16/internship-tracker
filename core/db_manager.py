@@ -94,6 +94,7 @@ class DBManager:
                     top_negative TEXT NULL,
                     rejection_reason TEXT NULL,
                     status TEXT NOT NULL DEFAULT 'UNSCORED',
+                    applied_at TEXT NULL,
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 );
@@ -138,6 +139,7 @@ class DBManager:
             for col_name, col_def in (
                 ("top_positive", "TEXT NULL"),
                 ("top_negative", "TEXT NULL"),
+                ("applied_at", "TEXT NULL"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
@@ -440,3 +442,96 @@ class DBManager:
                     """
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_jobs_filtered(
+        self,
+        status: str = "NEW",
+        min_score: int = 45,
+        source: str = "Tümü",
+        search_query: str = "",
+    ) -> list[dict[str, Any]]:
+        """Query jobs for the UI with status, score, platform source, and search filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if status == "REJECTED":
+            clauses.append("(status IN ('REJECTED', 'BLACKLISTED') OR (status = 'NEW' AND COALESCE(match_score, 0) = 0))")
+        elif status and status != "ALL":
+            clauses.append("status = ?")
+            params.append(status)
+
+        if min_score > 0:
+            clauses.append("COALESCE(match_score, 0) >= ?")
+            params.append(min_score)
+
+        if source and source != "Tümü":
+            clauses.append("platforms_json LIKE ?")
+            params.append(f"%{source}%")
+
+        q = (search_query or "").strip()
+        if q:
+            like_q = f"%{q}%"
+            clauses.append(
+                "(title LIKE ? OR company LIKE ? OR location LIKE ? OR COALESCE(description, '') LIKE ?)"
+            )
+            params.extend([like_q, like_q, like_q, like_q])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT * FROM jobs
+            {where_sql}
+            ORDER BY match_score DESC NULLS LAST, last_seen_at DESC, id ASC
+        """
+        with self.get_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_as_applied(self, job_id: int) -> None:
+        """Mark a job as APPLIED, set applied_at timestamp, and log the transition."""
+        now_iso = utc_now_iso()
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"Ilan bulunamadi: id={job_id}")
+            old_status = row["status"]
+            conn.execute(
+                "UPDATE jobs SET status = 'APPLIED', applied_at = ? WHERE id = ?",
+                (now_iso, job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO application_logs (job_id, old_status, new_status, note, changed_at)
+                VALUES (?, ?, 'APPLIED', 'UI uzerinden basvuruldu olarak isaretlendi', ?)
+                """,
+                (job_id, old_status, now_iso),
+            )
+
+    def mark_as_rejected(self, job_id: int, reason: str) -> None:
+        """Mark a job as REJECTED with rejection_reason and log the transition."""
+        clean_reason = clean_whitespace(reason) or "Belirtilmedi"
+        self.update_job_status(
+            job_id=job_id,
+            new_status="REJECTED",
+            rejection_reason=clean_reason,
+            note=clean_reason,
+        )
+
+    def get_dashboard_metrics(self) -> dict[str, int]:
+        """Return summary counts for the decision-support dashboard."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'NEW' THEN 1 ELSE 0 END) AS new_count,
+                    SUM(CASE WHEN status = 'NEW' AND COALESCE(match_score, 0) >= 70 THEN 1 ELSE 0 END) AS high_match_count,
+                    SUM(CASE WHEN status = 'APPLIED' THEN 1 ELSE 0 END) AS applied_count,
+                    SUM(CASE WHEN status IN ('REJECTED', 'BLACKLISTED') OR (status = 'NEW' AND COALESCE(match_score, 0) = 0) THEN 1 ELSE 0 END) AS rejected_count
+                FROM jobs
+                """
+            ).fetchone()
+            return {
+                "new_count": int(row["new_count"] or 0),
+                "high_match_count": int(row["high_match_count"] or 0),
+                "applied_count": int(row["applied_count"] or 0),
+                "rejected_count": int(row["rejected_count"] or 0),
+            }
