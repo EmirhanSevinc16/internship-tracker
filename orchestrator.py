@@ -109,6 +109,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Agent 2 AI puanlama asamasini atla.",
     )
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Tek seferlik genis tarama modu (Kariyer.net tum sayfalar, tarih kisiti olmadan).",
+    )
     return parser.parse_args()
 
 
@@ -122,9 +127,23 @@ def main() -> None:
         print("[ORCHESTRATOR] --no-sync aktif: Drive Pull atlandi.")
 
     db = DBManager(DB_PATH)
+    existing_dedup_keys = db.get_existing_dedup_keys()
+    existing_urls = db.get_existing_urls()
+    print(
+        f"[ORCHESTRATOR] Mod: {'BACKFILL (Mod 2)' if args.backfill else 'GUNLUK 48 SAAT (Mod 1)'} | "
+        f"Mevcut DB kayitlari: {len(existing_dedup_keys)}"
+    )
+
     pipelines: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = [
         ("LinkedIn", fetch_linkedin),
-        ("Kariyer.net", fetch_kariyernet),
+        (
+            "Kariyer.net",
+            lambda: fetch_kariyernet(
+                backfill=args.backfill,
+                existing_dedup_keys=existing_dedup_keys,
+                existing_urls=existing_urls,
+            ),
+        ),
         ("Youthall", fetch_youthall),
     ]
 

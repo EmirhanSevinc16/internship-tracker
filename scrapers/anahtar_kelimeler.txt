@@ -1,28 +1,6 @@
-veri
-data
-analiz
-analist
-analyst
-analytics
-iş zekası
-business intelligence
-BI*
-yapay zeka
-AI*
-makine öğrenmesi
-machine learning
-python
-sql
-power bi*
-raporlama
-reporting
-optimizasyon
-optimization
-endüstri mühendis
-industrial engineer
-strateji
-strategy
-planlama
-planning
-staj 
-stajyer
+Muhasebe
+İnsan Kaynakları
+Mimar
+Hukuk
+Avukat
+Mali Müşavir

@@ -1,13 +1,18 @@
 """
-PoC Script: Kariyer.net Istanbul Job Listings Scraper.
-Reads target URL & selectors from `kariyer.net_notlar` (reference) and keywords
-from `anahtar_kelimeler.txt`, fetches listing pages with requests + BeautifulSoup,
-filters by title keywords, deduplicates by URL, and exports to CSV and JSON.
+Kariyer.net Istanbul Internship Scraper (`scrapers/kariyernet/kariyernet_taslak.py`).
+Supports two modes:
+  - Mode 1 (Default / Daily 48h): Scrapes recent (<= 48h) Istanbul internship postings.
+  - Mode 2 (Backfill / --backfill): Scrapes all active Istanbul internship postings across all pages.
+Uses `scrapers/anahtar_kelimeler.txt` as a NEGATIVE (exclude/blacklist) keyword list
+with Turkish-safe normalization (`tr_lower`), skips jobs already present in SQLite
+(`dedup_key` / `url`) before fetching detail pages, and returns canonical job dicts.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import random
 import re
 import sys
 import time
@@ -19,20 +24,28 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from core.normalizer import make_dedup_key, normalize_company, normalize_title
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 BASE_DIR = Path(__file__).resolve().parent
 BASE_SITE = "https://www.kariyer.net"
-TARGET_URL = "https://www.kariyer.net/is-ilanlari/istanbul-yeni?ct=34,82&date=1g"
+BASE_TARGET_URL = "https://www.kariyer.net/is-ilanlari/istanbul-stajyer?ct=34,82"
+DAILY_TARGET_URL = "https://www.kariyer.net/is-ilanlari/istanbul-stajyer?ct=34,82&lpst=8"
 KEYWORDS_FILE = BASE_DIR.parent / "anahtar_kelimeler.txt"
 
 OUTPUT_DIR = BASE_DIR
 CSV_PATH = OUTPUT_DIR / "sample_kariyernet_jobs.csv"
 JSON_PATH = OUTPUT_DIR / "sample_kariyernet_jobs.json"
 
-MAX_PAGES = 5
-PAGE_DELAY_SECONDS = 2.5
+MAX_PAGES_DAILY = 5
+MAX_PAGES_BACKFILL = 50
+DETAIL_DELAY_SECONDS = 1.5
 REQUEST_TIMEOUT = 20
 
 HEADERS = {
@@ -53,15 +66,16 @@ HEADERS = {
 
 
 def tr_lower(text: str) -> str:
+    """Lowercase text safely for Turkish characters (İ -> i, I -> ı)."""
     if not text:
         return ""
     return text.replace("İ", "i").replace("I", "ı").lower()
 
 
-def load_keyword_rules(path: Path) -> list[tuple[str, re.Pattern[str] | None]]:
-    """Load keyword rules from file using tr_lower() and '*' word-boundary support."""
+def load_exclude_rules(path: Path) -> list[tuple[str, re.Pattern[str] | None]]:
+    """Load NEGATIVE (exclude) keyword rules from anahtar_kelimeler.txt using tr_lower()."""
     if not path.exists():
-        raise FileNotFoundError(f"Anahtar kelime dosyasi bulunamadi: {path}")
+        raise FileNotFoundError(f"Haric tutma kelime dosyasi bulunamadi: {path}")
 
     raw_text = path.read_text(encoding="utf-8")
     rules: list[tuple[str, re.Pattern[str] | None]] = []
@@ -83,6 +97,35 @@ def load_keyword_rules(path: Path) -> list[tuple[str, re.Pattern[str] | None]]:
                 rules.append((raw_kw, None))
 
     return rules
+
+
+def is_excluded_title(title: str, exclude_rules: list[tuple[str, re.Pattern[str] | None]]) -> bool:
+    """Return True if tr_lower(title) contains any excluded/blacklisted keyword."""
+    norm_title = tr_lower(title)
+    for kw, pattern in exclude_rules:
+        if pattern is not None:
+            if pattern.search(norm_title):
+                return True
+        elif kw in norm_title:
+            return True
+    return False
+
+
+def is_within_48h(ad_date_text: str) -> bool:
+    """
+    Return True if Kariyer.net card date label represents a posting/update
+    within the last 48 hours (e.g., '4 saat', 'update 9 saat', 'bugün', 'dün', '1 gün', '2 gün').
+    """
+    norm = tr_lower(ad_date_text).strip()
+    if not norm:
+        return True
+    if any(tok in norm for tok in ("dakika", "saat", "bugün", "dün", "yeni", "az önce")):
+        return True
+    match = re.search(r"(\d+)\s*gün", norm)
+    if match:
+        days = int(match.group(1))
+        return days <= 2
+    return False
 
 
 def extract_text(card: BeautifulSoup, selector: str) -> str:
@@ -107,7 +150,8 @@ def parse_job_cards(html: str) -> tuple[list[dict[str, str]], BeautifulSoup]:
                 "company": extract_text(card, '[data-test="subtitle"]'),
                 "location": extract_text(card, '[data-test="location"]'),
                 "work_model": extract_text(card, '[data-test="work-model"]'),
-                "employment_type": extract_text(card, '[data-test="text"]'),
+                "employment_type": extract_text(card, '[data-test="text"]') or "Stajyer",
+                "ad_date": extract_text(card, '[data-test="ad-date"]'),
                 "url": full_url,
                 "platform": "Kariyer.net",
             }
@@ -116,16 +160,22 @@ def parse_job_cards(html: str) -> tuple[list[dict[str, str]], BeautifulSoup]:
     return jobs, soup
 
 
-def has_next_page(soup: BeautifulSoup, current_page: int) -> bool:
-    """Check pagination links/buttons to determine whether a next page exists."""
+def find_next_page_url(soup: BeautifulSoup, current_page: int, base_url: str) -> str | None:
+    """Find the next pagination URL (cp=current_page+1) if available."""
     next_cp = f"cp={current_page + 1}"
     for link in soup.select("a[href]"):
-        if next_cp in (link.get("href") or ""):
-            return True
+        href = (link.get("href") or "").strip()
+        if next_cp in href:
+            return urljoin(BASE_SITE, href)
+
     next_btn = soup.select_one('[data-test="pagination-next"], a[rel="next"]')
     if next_btn and "disabled" not in (next_btn.get("class") or []):
-        return True
-    return False
+        href = (next_btn.get("href") or "").strip()
+        if href:
+            return urljoin(BASE_SITE, href)
+        return f"{base_url}&cp={current_page + 1}"
+
+    return None
 
 
 def diagnose_empty_response(resp: requests.Response, html: str) -> None:
@@ -142,39 +192,38 @@ def diagnose_empty_response(resp: requests.Response, html: str) -> None:
 
     if resp.status_code in (403, 429, 503) or "cloudflare" in lower_html or "cf-browser-verification" in lower_html:
         print("  - Olasi Neden     : Anti-bot / Cloudflare veya WAF engeli tespit edildi.")
-    elif "__nuxt" in lower_html or "__next" in lower_html or "id=\"app\"" in lower_html:
-        print("  - Olasi Neden     : Sayfa istemci tarafli (JavaScript/SPA) yukleniyor olabilir; statik HTML icinde ilan karti bulunamadi.")
+    elif "__nuxt" in lower_html or "__next" in lower_html or 'id="app"' in lower_html:
+        print("  - Olasi Neden     : Sayfa istemci tarafli (JavaScript/SPA) yukleniyor olabilir.")
     else:
-        print("  - Olasi Neden     : Hedef secici ('a[data-test=\"ad-card-item\"]') HTML icinde eslesmedi veya sonuc bos.")
+        print("  - Olasi Neden     : Hedef secici ('a[data-test=\"ad-card-item\"]') HTML icinde eslesmedi.")
 
 
-def matches_keywords(title: str, rules: list[tuple[str, re.Pattern[str] | None]]) -> bool:
-    """Return True if tr_lower(title) matches at least one keyword rule."""
-    norm_title = tr_lower(title)
-    for kw, pattern in rules:
-        if pattern is not None:
-            if pattern.search(norm_title):
-                return True
-        elif kw in norm_title:
-            return True
-    return False
+def fetch_kariyernet_jobs(backfill: bool = False) -> tuple[list[dict[str, str]], int | None]:
+    """
+    Fetch paginated job cards from Kariyer.net.
+    - backfill=False (Mode 1 - Daily 48h): Scans DAILY_TARGET_URL up to MAX_PAGES_DAILY.
+    - backfill=True  (Mode 2 - Backfill):  Scans BASE_TARGET_URL across all pages up to MAX_PAGES_BACKFILL.
+    """
+    base_url = BASE_TARGET_URL if backfill else DAILY_TARGET_URL
+    max_pages = MAX_PAGES_BACKFILL if backfill else MAX_PAGES_DAILY
+    mode_label = "MOD 2 (BACKFILL - TUM ILANLAR)" if backfill else "MOD 1 (GUNLUK 48 SAAT)"
+    print(f"[KARIYER.NET] Calisma Modu: {mode_label}")
 
-
-def fetch_kariyernet_jobs() -> tuple[list[dict[str, str]], int | None]:
-    """Fetch paginated job cards from Kariyer.net."""
     all_jobs: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     last_status: int | None = None
+    next_url: str | None = base_url
 
     with requests.Session() as session:
         session.headers.update(HEADERS)
 
-        for page in range(1, MAX_PAGES + 1):
-            page_url = TARGET_URL if page == 1 else f"{TARGET_URL}&cp={page}"
-            print(f"[Sayfa {page}] Istek gonderiliyor: {page_url}")
+        for page in range(1, max_pages + 1):
+            if not next_url:
+                break
 
+            print(f"[Sayfa {page}] Istek gonderiliyor: {next_url}")
             try:
-                resp = session.get(page_url, timeout=REQUEST_TIMEOUT)
+                resp = session.get(next_url, timeout=REQUEST_TIMEOUT)
                 last_status = resp.status_code
                 print(f"  -> HTTP Durum Kodu: {resp.status_code}")
             except requests.RequestException as exc:
@@ -205,18 +254,17 @@ def fetch_kariyernet_jobs() -> tuple[list[dict[str, str]], int | None]:
 
             print(f"  -> Yeni eklenen benzersiz kart: {new_count}")
 
-            if new_count == 0 or not has_next_page(soup, page):
+            next_url = find_next_page_url(soup, page, base_url)
+            if new_count == 0 or not next_url:
                 print("  -> Sonraki sayfa bulunamadi veya yeni ilan yok, sayfalama durduruldu.")
                 break
 
-            if page < MAX_PAGES:
-                print(f"  -> Sayfalar arasi gecikme: {PAGE_DELAY_SECONDS} saniye bekleniyor...")
-                time.sleep(PAGE_DELAY_SECONDS)
+            if page < max_pages:
+                delay = random.uniform(2.5, 4.5)
+                print(f"  -> Sayfalar arasi gecikme: {delay:.2f} saniye bekleniyor...")
+                time.sleep(delay)
 
     return all_jobs, last_status
-
-
-DETAIL_DELAY_SECONDS = 1.5
 
 
 def fetch_detail_description(session: requests.Session, url: str) -> str | None:
@@ -245,28 +293,70 @@ def fetch_detail_description(session: requests.Session, url: str) -> str | None:
     return None
 
 
-def fetch_jobs(fetch_details: bool = True) -> list[dict[str, Any]]:
-    """Fetch filtered, deduplicated Kariyer.net jobs in canonical dict format."""
-    rules = load_keyword_rules(KEYWORDS_FILE)
-    raw_jobs, _ = fetch_kariyernet_jobs()
-    filtered_jobs = [job for job in raw_jobs if matches_keywords(job["title"], rules)]
+def fetch_jobs(
+    fetch_details: bool = True,
+    backfill: bool = False,
+    existing_dedup_keys: set[str] | None = None,
+    existing_urls: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Fetch Kariyer.net Istanbul internship jobs in canonical dict format.
+    - Excludes titles matching negative keywords in `scrapers/anahtar_kelimeler.txt`.
+    - In Daily mode (backfill=False), keeps only postings/updates within 48 hours.
+    - Skips jobs already present in `existing_dedup_keys` or `existing_urls`
+      so detail pages are never fetched for known listings.
+    """
+    exclude_rules = load_exclude_rules(KEYWORDS_FILE)
+    raw_jobs, _ = fetch_kariyernet_jobs(backfill=backfill)
 
-    deduped: list[dict[str, Any]] = []
+    date_filtered_out = 0
+    excluded_by_keyword = 0
+    skipped_existing = 0
+    candidates: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    for job in filtered_jobs:
+
+    known_keys = existing_dedup_keys or set()
+    known_urls = existing_urls or set()
+
+    for job in raw_jobs:
+        if not backfill and not is_within_48h(job.get("ad_date", "")):
+            date_filtered_out += 1
+            continue
+
+        if is_excluded_title(job["title"], exclude_rules):
+            excluded_by_keyword += 1
+            continue
+
         url = job["url"]
         if url:
             if url in seen_urls:
                 continue
             seen_urls.add(url)
-        deduped.append(job)
 
-    if fetch_details and deduped:
+        d_key = make_dedup_key(
+            normalize_company(job["company"]),
+            normalize_title(job["title"]),
+        )
+        if (d_key and d_key in known_keys) or (url and url in known_urls):
+            skipped_existing += 1
+            continue
+
+        candidates.append(job)
+
+    print(
+        f"[KARIYER.NET OZET] Ham: {len(raw_jobs)} | "
+        f"48s disi elenen: {date_filtered_out} | "
+        f"Negatif kelimeyle reddedilen: {excluded_by_keyword} | "
+        f"DB'de mevcut (atlanan): {skipped_existing} | "
+        f"Yeni aday: {len(candidates)}"
+    )
+
+    if fetch_details and candidates:
         with requests.Session() as session:
             session.headers.update(HEADERS)
-            for idx, job in enumerate(deduped):
+            for idx, job in enumerate(candidates):
                 job["description"] = fetch_detail_description(session, job["url"])
-                if idx < len(deduped) - 1:
+                if idx < len(candidates) - 1:
                     time.sleep(DETAIL_DELAY_SECONDS)
 
     return [
@@ -282,16 +372,29 @@ def fetch_jobs(fetch_details: bool = True) -> list[dict[str, Any]]:
             "deadline": None,
             "platform": "Kariyer.net",
             "url": job["url"],
-            "raw_metadata": {},
+            "raw_metadata": {"ad_date": job.get("ad_date", "")},
         }
-        for job in deduped
+        for job in candidates
     ]
 
 
-def save_outputs(jobs: list[dict[str, str]]) -> None:
+def fetch_jobs_backfill(
+    fetch_details: bool = True,
+    existing_dedup_keys: set[str] | None = None,
+    existing_urls: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Convenience wrapper for Mode 2 (all active Istanbul internship postings)."""
+    return fetch_jobs(
+        fetch_details=fetch_details,
+        backfill=True,
+        existing_dedup_keys=existing_dedup_keys,
+        existing_urls=existing_urls,
+    )
+
+
+def save_outputs(jobs: list[dict[str, Any]]) -> None:
     """Save filtered & deduplicated jobs to CSV (utf-8-sig) and JSON."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
     columns = [
         "title",
         "company",
@@ -313,40 +416,34 @@ def save_outputs(jobs: list[dict[str, str]]) -> None:
 
 
 def main() -> None:
-    rules = load_keyword_rules(KEYWORDS_FILE)
-    exact_count = sum(1 for _, pat in rules if pat is not None)
-    print(f"Yuklenen anahtar kelime kurali ({KEYWORDS_FILE}): {len(rules)} ({exact_count} tam kelime '*')")
+    parser = argparse.ArgumentParser(description="Kariyer.net Istanbul Stajyer Scraper")
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Mod 2: Tarih kisiti olmadan tum sayfalari tara.",
+    )
+    parser.add_argument(
+        "--no-details",
+        action="store_true",
+        help="Detay sayfalarina istek atmadan sadece liste kartlarini test et.",
+    )
+    args = parser.parse_args()
 
-    raw_jobs, last_status = fetch_kariyernet_jobs()
-    filtered_jobs = [job for job in raw_jobs if matches_keywords(job["title"], rules)]
+    exclude_rules = load_exclude_rules(KEYWORDS_FILE)
+    print(f"Yuklenen negatif (haric tutma) kelime sayisi ({KEYWORDS_FILE}): {len(exclude_rules)}")
+    print(f"  -> Kelimeler: {[kw for kw, _ in exclude_rules]}")
 
-    # url uzerinden tekillestirme garantisi
-    deduped_jobs: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
-    for job in filtered_jobs:
-        url = job["url"]
-        if url:
-            if url in seen_urls:
-                continue
-            seen_urls.add(url)
-        deduped_jobs.append(job)
+    jobs = fetch_jobs(fetch_details=not args.no_details, backfill=args.backfill)
 
     print("\n" + "=" * 70)
-    print("KARIYER.NET PoC TANI RAPORU")
+    print("KARIYER.NET TANI RAPORU")
     print("=" * 70)
-    print(f"Son HTTP Durum Kodu                 : {last_status}")
-    print(f"Toplam Okunan Ham Ilan Karti Sayisi : {len(raw_jobs)}")
-    print(f"Anahtar Kelime Filtresinden Gecen   : {len(deduped_jobs)}")
+    print(f"Filtrelerden Gecen Yeni Ilan Sayisi : {len(jobs)}")
+    for idx, job in enumerate(jobs[:5], start=1):
+        print(f"  [{idx}] {job['title']} | {job['company']} | {job['location']} | {job['work_model']}")
+        print(f"      {job['url']}")
 
-    if deduped_jobs:
-        print("\nOrnek Ilanlar (Ilk 5):")
-        for idx, job in enumerate(deduped_jobs[:5], start=1):
-            print(f"  [{idx}] {job['title']} | {job['company']} | {job['location']} | {job['work_model']} | {job['employment_type']}")
-            print(f"      {job['url']}")
-    else:
-        print("\n[UYARI] Filtre sonrasinda veya kazima asamasinda eslesen ilan bulunamadi.")
-
-    save_outputs(deduped_jobs)
+    save_outputs(jobs)
 
 
 if __name__ == "__main__":

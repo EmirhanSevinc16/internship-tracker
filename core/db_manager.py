@@ -516,6 +516,28 @@ class DBManager:
             note=clean_reason,
         )
 
+    def get_existing_dedup_keys(self) -> set[str]:
+        """Return all dedup_key values currently stored in jobs."""
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT dedup_key FROM jobs").fetchall()
+            return {row["dedup_key"] for row in rows if row["dedup_key"]}
+
+    def get_existing_urls(self) -> set[str]:
+        """Return all known job URLs currently stored in jobs.urls_json."""
+        urls: set[str] = set()
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT urls_json FROM jobs").fetchall()
+            for row in rows:
+                try:
+                    mapping = json.loads(row["urls_json"] or "{}")
+                    if isinstance(mapping, dict):
+                        for u in mapping.values():
+                            if u:
+                                urls.add(str(u).strip())
+                except Exception:
+                    continue
+        return urls
+
     def get_dashboard_metrics(self) -> dict[str, int]:
         """Return summary counts for the decision-support dashboard."""
         with self.get_connection() as conn:
