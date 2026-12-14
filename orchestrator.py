@@ -112,7 +112,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--backfill",
         action="store_true",
-        help="Tek seferlik genis tarama modu (Kariyer.net tum sayfalar, tarih kisiti olmadan).",
+        help="Tek seferlik genis tarama modu (LinkedIn 30 gun + Kariyer.net tum sayfalar).",
     )
     return parser.parse_args()
 
@@ -135,7 +135,14 @@ def main() -> None:
     )
 
     pipelines: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = [
-        ("LinkedIn", fetch_linkedin),
+        (
+            "LinkedIn",
+            lambda: fetch_linkedin(
+                backfill=args.backfill,
+                existing_dedup_keys=existing_dedup_keys,
+                existing_urls=existing_urls,
+            ),
+        ),
         (
             "Kariyer.net",
             lambda: fetch_kariyernet(

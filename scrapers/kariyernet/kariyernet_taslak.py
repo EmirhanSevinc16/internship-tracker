@@ -100,14 +100,19 @@ def load_exclude_rules(path: Path) -> list[tuple[str, re.Pattern[str] | None]]:
 
 
 def is_excluded_title(title: str, exclude_rules: list[tuple[str, re.Pattern[str] | None]]) -> bool:
-    """Return True if tr_lower(title) contains any excluded/blacklisted keyword."""
-    norm_title = tr_lower(title)
-    for kw, pattern in exclude_rules:
-        if pattern is not None:
-            if pattern.search(norm_title):
+    """
+    Return True if title contains any excluded/blacklisted keyword.
+    Checks both Turkish tr_lower (İ->i, I->ı) and standard English lower()
+    so uppercase English titles like 'SOCIAL MEDIA' or 'MARKETING' also match.
+    """
+    candidates = (tr_lower(title), (title or "").lower())
+    for text in candidates:
+        for kw, pattern in exclude_rules:
+            if pattern is not None:
+                if pattern.search(text):
+                    return True
+            elif kw in text:
                 return True
-        elif kw in norm_title:
-            return True
     return False
 
 

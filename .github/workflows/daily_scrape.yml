@@ -2,8 +2,8 @@ name: Daily Internship Scrape
 
 on:
   schedule:
-    # 01:37 UTC = 04:37 Istanbul (TRT, UTC+3)
-    - cron: '37 1 * * *'
+    # 13:20 UTC = 16:20 GMT+3 -> ~11h 40m ortalama CI kuyruk gecikmesi ile 02:00-06:00 GMT+3 hedef penceresi
+    - cron: '20 13 * * *'
   workflow_dispatch:
 
 concurrency:

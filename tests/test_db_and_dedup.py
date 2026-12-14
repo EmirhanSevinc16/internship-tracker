@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -17,6 +18,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from core.db_manager import DBManager
 from core.normalizer import normalize_company, tr_lower
+from scrapers.linkedin.linkedin_taslak import (
+    enrich_candidates_with_details,
+    parse_linkedin_detail_html,
+)
 
 
 class TestDBAndDedup(unittest.TestCase):
@@ -168,6 +173,53 @@ class TestDBAndDedup(unittest.TestCase):
         self.assertEqual(action_2, "merged")
         self.assertEqual(ok_id_2, ok_id)
         self.assertEqual(self.db.get_job_by_id(ok_id)["status"], "APPLIED")
+
+    def test_linkedin_detail_html_parsing_selectors(self) -> None:
+        html_markup = """
+        <html><body>
+          <div class="show-more-less-html__markup">
+            <p>Veri Analitigi Stajyeri ariyoruz.</p>
+            <ul><li>Python ve SQL bilgisi</li><li>Power BI</li></ul>
+          </div>
+        </body></html>
+        """
+        parsed = parse_linkedin_detail_html(html_markup)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertIn("Veri Analitigi Stajyeri", parsed)
+        self.assertIn("Python ve SQL bilgisi", parsed)
+
+        html_fallback = '<div data-test-id="job-details">  Detay   metni  burada. </div>'
+        self.assertEqual(parse_linkedin_detail_html(html_fallback), "Detay metni burada.")
+
+    def test_linkedin_detail_enrichment_429_graceful_stop(self) -> None:
+        candidates = [
+            {"title": "Intern 1", "url": "https://www.linkedin.com/jobs/view/1", "description": None},
+            {"title": "Intern 2", "url": "https://www.linkedin.com/jobs/view/2", "description": None},
+            {"title": "Intern 3", "url": "https://www.linkedin.com/jobs/view/3", "description": None},
+        ]
+        resp_ok = MagicMock(
+            status_code=200,
+            text='<div class="description__text">Birinci ilan tam aciklamasi</div>',
+        )
+        resp_429 = MagicMock(status_code=429, text="Too Many Requests")
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [resp_ok, resp_429, resp_ok]
+
+        fetched = enrich_candidates_with_details(
+            candidates,
+            max_details=10,
+            session=mock_session,
+            sleep_fn=lambda _: None,
+        )
+
+        # Ilk ilan doldu, 2. ilanda 429 alindi ve 3. ilana hic istek atilmadan durdu
+        self.assertEqual(fetched, 1)
+        self.assertEqual(candidates[0]["description"], "Birinci ilan tam aciklamasi")
+        self.assertIsNone(candidates[1]["description"])
+        self.assertIsNone(candidates[2]["description"])
+        self.assertEqual(mock_session.get.call_count, 2)
 
 
 if __name__ == "__main__":
