@@ -328,6 +328,15 @@ def parse_platforms(platforms_json: str) -> list[str]:
         return []
 
 
+def parse_stage_history(stage_history_json: str | None) -> list[dict[str, str]]:
+    """Parse stage_history JSON list safely."""
+    try:
+        vals = json.loads(stage_history_json or "[]")
+        return vals if isinstance(vals, list) else []
+    except Exception:
+        return []
+
+
 def render_job_card(db: DBManager, job: dict[str, Any]) -> None:
     """Render a single slothUI-styled job listing card."""
     job_id = int(job["id"])
@@ -401,9 +410,70 @@ def render_job_card(db: DBManager, job: dict[str, Any]) -> None:
                         sync_push_safe()
                         st.rerun()
             elif status == "APPLIED":
-                st.markdown('<span class="sloth-badge-pos">✓ Başvuruldu</span>', unsafe_allow_html=True)
+                outcome = job.get("application_outcome") or "ONGOING"
+                if outcome == "COMPANY_REJECTED":
+                    st.markdown('<span class="sloth-badge-neg">✕ Red Geldi</span>', unsafe_allow_html=True)
+                else:
+                    st.markdown('<span class="sloth-badge-pos">✓ Başvuruldu</span>', unsafe_allow_html=True)
             else:
                 st.markdown(f'<span class="sloth-badge-neg">✕ {html.escape(status)}</span>', unsafe_allow_html=True)
+
+        # Basvurulanlar sekmesine ozel kart alti aksiyonlar ve asama gecmisi
+        if status == "APPLIED":
+            outcome = job.get("application_outcome") or "ONGOING"
+            stage_history = parse_stage_history(job.get("stage_history"))
+
+            act_c1, act_c2, _ = st.columns([1.3, 1.5, 4.2], gap="small")
+            with act_c1:
+                rej_btn_label = "Reddi Geri Al" if outcome == "COMPANY_REJECTED" else "Red Geldi"
+                if st.button(rej_btn_label, key=f"comp_rej_{job_id}", type="secondary", use_container_width=True):
+                    db.toggle_company_rejected(job_id)
+                    sync_push_safe()
+                    st.rerun()
+            with act_c2:
+                if st.button("Aşama İlerlendi", key=f"stage_btn_{job_id}", type="primary", use_container_width=True):
+                    if st.session_state.get("staging_id") == job_id:
+                        st.session_state.pop("staging_id", None)
+                    else:
+                        st.session_state["staging_id"] = job_id
+
+            if st.session_state.get("staging_id") == job_id:
+                st_in, st_save, st_cancel = st.columns([4.2, 1.1, 1.0], gap="small")
+                with st_in:
+                    stage_note = st.text_input(
+                        "Aşama Notu",
+                        key=f"stage_note_{job_id}",
+                        placeholder="Örn: İK ön görüşmesi yapıldı, teknik vaka gönderildi...",
+                        label_visibility="collapsed",
+                    )
+                with st_save:
+                    if st.button("Kaydet", key=f"stage_save_{job_id}", type="primary", use_container_width=True):
+                        if stage_note.strip():
+                            db.add_stage_note(job_id, stage_note)
+                            st.session_state.pop("staging_id", None)
+                            sync_push_safe()
+                            st.rerun()
+                        else:
+                            st.warning("Lütfen bir aşama notu girin.")
+                with st_cancel:
+                    if st.button("İptal", key=f"stage_cancel_{job_id}", type="secondary", use_container_width=True):
+                        st.session_state.pop("staging_id", None)
+                        st.rerun()
+
+            if stage_history:
+                timeline_items = "".join(
+                    f'<div style="font-size:0.84rem; color:#374151; margin:3px 0;">'
+                    f'<span style="font-family:\'JetBrains Mono\',monospace; color:#4F46E5; font-weight:600;">'
+                    f'{html.escape(str(item.get("date", "")))}</span> • {html.escape(str(item.get("note", "")))}</div>'
+                    for item in stage_history
+                )
+                st.markdown(
+                    f'<div style="background:#F9FAFB; border:1px solid #E5E7EB; border-radius:10px; '
+                    f'padding:10px 14px; margin:8px 0 4px 0;">'
+                    f'<div style="font-size:0.78rem; font-weight:700; color:#6B7280; margin-bottom:4px;">SÜREÇ AŞAMALARI</div>'
+                    f'{timeline_items}</div>',
+                    unsafe_allow_html=True,
+                )
 
         # Inline rejection reason selector
         if st.session_state.get("rejecting_id") == job_id:
@@ -470,7 +540,7 @@ def main() -> None:
         with f1:
             status_label = st.segmented_control(
                 "Durum",
-                options=["Yeni İlanlar", "Başvurulanlar", "Reddedilenler & Red Flag"],
+                options=["Yeni İlanlar", "Başvurulanlar", "Başvurulmayan"],
                 default="Yeni İlanlar",
                 label_visibility="collapsed",
             )
@@ -489,10 +559,23 @@ def main() -> None:
                 label_visibility="collapsed",
             )
 
+        selected_outcomes: list[str] | None = None
+        if status_label == "Başvurulanlar":
+            oc1, oc2, _ = st.columns([1.4, 1.4, 4.2], gap="small")
+            with oc1:
+                show_ongoing = st.checkbox("Devam Edenler", value=True, key="filter_ongoing")
+            with oc2:
+                show_company_rejected = st.checkbox("Reddedilenler", value=True, key="filter_company_rejected")
+            selected_outcomes = []
+            if show_ongoing:
+                selected_outcomes.append("ONGOING")
+            if show_company_rejected:
+                selected_outcomes.append("COMPANY_REJECTED")
+
     status_map = {
         "Yeni İlanlar": "NEW",
         "Başvurulanlar": "APPLIED",
-        "Reddedilenler & Red Flag": "REJECTED",
+        "Başvurulmayan": "REJECTED",
     }
     score_map = {
         "45+ Önerilen": 45,
@@ -511,6 +594,7 @@ def main() -> None:
         min_score=selected_min_score,
         source=selected_source,
         search_query=search_query,
+        outcomes=selected_outcomes,
     )
 
     # Result counter & inline metrics
@@ -519,7 +603,7 @@ def main() -> None:
         <div class="sloth-header-row">
             <div class="sloth-result-counter">İstanbul Staj İlanları • {len(jobs)} Sonuç</div>
             <div class="sloth-metrics-inline">
-                Yeni: {metrics['new_count']} • 70+ Uyum: {metrics['high_match_count']} • Başvurulan: {metrics['applied_count']} • Reddedilen: {metrics['rejected_count']}
+                Yeni: {metrics['new_count']} • 70+ Uyum: {metrics['high_match_count']} • Başvurulan: {metrics['applied_count']} • Başvurulmayan: {metrics['unapplied_count']} • Reddedilen: {metrics['company_rejected_count']}
             </div>
         </div>
         """,

@@ -5,6 +5,7 @@ Uses a temporary SQLite database so production data is never touched.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
@@ -16,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from core.api_app import create_api_app
 from core.db_manager import DBManager
 from core.normalizer import normalize_company, tr_lower
 from scrapers.linkedin.linkedin_taslak import (
@@ -220,6 +222,99 @@ class TestDBAndDedup(unittest.TestCase):
         self.assertIsNone(candidates[1]["description"])
         self.assertIsNone(candidates[2]["description"])
         self.assertEqual(mock_session.get.call_count, 2)
+
+    def test_application_outcome_stages_and_dual_filter(self) -> None:
+        j1, _ = self.db.upsert_job(
+            {"title": "BI Intern", "company": "Firm A", "url": "https://ex.com/a", "platform": "LinkedIn"}
+        )
+        j2, _ = self.db.upsert_job(
+            {"title": "Data Intern", "company": "Firm B", "url": "https://ex.com/b", "platform": "LinkedIn"}
+        )
+        j3, _ = self.db.upsert_job(
+            {"title": "Sales Intern", "company": "Firm C", "url": "https://ex.com/c", "platform": "LinkedIn"}
+        )
+
+        self.db.mark_as_applied(j1)
+        self.db.mark_as_applied(j2)
+        self.db.mark_as_rejected(j3, "Rol ilgisiz")
+
+        # Varsayilan outcome ONGOING ve stage_history []
+        self.assertEqual(self.db.get_job_by_id(j1)["application_outcome"], "ONGOING")
+        self.assertEqual(json.loads(self.db.get_job_by_id(j1)["stage_history"]), [])
+
+        # Firmadan red geldi (toggle)
+        self.assertEqual(self.db.toggle_company_rejected(j2), "COMPANY_REJECTED")
+
+        # Asama ekleme (birden fazla kronolojik kayit)
+        h1 = self.db.add_stage_note(j1, "İK ön görüşmesi yapıldı", date_str="2026-12-15")
+        h2 = self.db.add_stage_note(j1, "Teknik vaka gönderildi", date_str="2026-12-16")
+        self.assertEqual(len(h1), 1)
+        self.assertEqual(len(h2), 2)
+        self.assertEqual(h2[1]["note"], "Teknik vaka gönderildi")
+
+        # Ikili bagimsiz filtre kontrolu
+        self.assertEqual([r["id"] for r in self.db.get_jobs_filtered("APPLIED", 0, outcomes=["ONGOING"])], [j1])
+        self.assertEqual([r["id"] for r in self.db.get_jobs_filtered("APPLIED", 0, outcomes=["COMPANY_REJECTED"])], [j2])
+        self.assertEqual(len(self.db.get_jobs_filtered("APPLIED", 0, outcomes=["ONGOING", "COMPANY_REJECTED"])), 2)
+        self.assertEqual(self.db.get_jobs_filtered("APPLIED", 0, outcomes=[]), [])
+
+        # Ozet metrik ayrimi: Basvurulmayan (status=REJECTED) vs Reddedilen (APPLIED+COMPANY_REJECTED)
+        metrics = self.db.get_dashboard_metrics()
+        self.assertEqual(metrics["applied_count"], 2)
+        self.assertEqual(metrics["unapplied_count"], 1)
+        self.assertEqual(metrics["company_rejected_count"], 1)
+
+    def test_api_endpoints_company_reject_and_add_stage(self) -> None:
+        job_id, _ = self.db.upsert_job(
+            {"title": "Analytics Intern", "company": "API Corp", "url": "https://ex.com/api", "platform": "Youthall"}
+        )
+        self.db.mark_as_applied(job_id)
+        api_app = create_api_app(self.db_path)
+
+        async def call_post(path: str, payload: dict | None = None) -> tuple[int, dict]:
+            body_bytes = json.dumps(payload or {}).encode("utf-8")
+            sent = False
+            status_code = 0
+            chunks: list[bytes] = []
+
+            async def receive() -> dict:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body_bytes, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                elif message["type"] == "http.response.body":
+                    chunks.append(message.get("body", b""))
+
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+            }
+            await api_app(scope, receive, send)
+            return status_code, json.loads(b"".join(chunks).decode("utf-8"))
+
+        st1, data1 = asyncio.run(call_post(f"/api/jobs/{job_id}/company-reject"))
+        self.assertEqual(st1, 200)
+        self.assertEqual(data1["application_outcome"], "COMPANY_REJECTED")
+
+        # Toggle geri alma
+        st2, data2 = asyncio.run(call_post(f"/api/jobs/{job_id}/company-reject"))
+        self.assertEqual(st2, 200)
+        self.assertEqual(data2["application_outcome"], "ONGOING")
+
+        # Asama ekleme endpoint'i
+        st3, data3 = asyncio.run(call_post(f"/api/jobs/{job_id}/add-stage", {"note": "Teknik mülakat tamamlandı"}))
+        self.assertEqual(st3, 200)
+        self.assertEqual(len(data3["stage_history"]), 1)
+        self.assertEqual(data3["stage_history"][0]["note"], "Teknik mülakat tamamlandı")
 
 
 if __name__ == "__main__":

@@ -95,6 +95,8 @@ class DBManager:
                     rejection_reason TEXT NULL,
                     status TEXT NOT NULL DEFAULT 'UNSCORED',
                     applied_at TEXT NULL,
+                    application_outcome TEXT NOT NULL DEFAULT 'ONGOING',
+                    stage_history TEXT NOT NULL DEFAULT '[]',
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 );
@@ -140,9 +142,18 @@ class DBManager:
                 ("top_positive", "TEXT NULL"),
                 ("top_negative", "TEXT NULL"),
                 ("applied_at", "TEXT NULL"),
+                ("application_outcome", "TEXT NOT NULL DEFAULT 'ONGOING'"),
+                ("stage_history", "TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
+
+            conn.execute(
+                "UPDATE jobs SET application_outcome = 'ONGOING' WHERE application_outcome IS NULL OR TRIM(application_outcome) = ''"
+            )
+            conn.execute(
+                "UPDATE jobs SET stage_history = '[]' WHERE stage_history IS NULL OR TRIM(stage_history) = ''"
+            )
 
     def add_to_blacklist(self, company_name: str, reason: str = "") -> None:
         """Add a company to company_blacklist using its normalized name."""
@@ -449,8 +460,9 @@ class DBManager:
         min_score: int = 45,
         source: str = "Tümü",
         search_query: str = "",
+        outcomes: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Query jobs for the UI with status, score, platform source, and search filters."""
+        """Query jobs for the UI with status, score, platform source, outcome, and search filters."""
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -459,6 +471,13 @@ class DBManager:
         elif status and status != "ALL":
             clauses.append("status = ?")
             params.append(status)
+
+        if status == "APPLIED" and outcomes is not None:
+            if not outcomes:
+                return []
+            placeholders = ", ".join("?" for _ in outcomes)
+            clauses.append(f"COALESCE(application_outcome, 'ONGOING') IN ({placeholders})")
+            params.extend(outcomes)
 
         if min_score > 0:
             clauses.append("COALESCE(match_score, 0) >= ?")
@@ -516,6 +535,86 @@ class DBManager:
             note=clean_reason,
         )
 
+    def toggle_company_rejected(self, job_id: int) -> str:
+        """
+        Toggle application_outcome between 'ONGOING' and 'COMPANY_REJECTED' for an applied job.
+        Returns the new application_outcome value.
+        """
+        now_iso = utc_now_iso()
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, COALESCE(application_outcome, 'ONGOING') AS outcome FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"Ilan bulunamadi: id={job_id}")
+
+            new_outcome = "ONGOING" if row["outcome"] == "COMPANY_REJECTED" else "COMPANY_REJECTED"
+            conn.execute(
+                "UPDATE jobs SET application_outcome = ? WHERE id = ?",
+                (new_outcome, job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO application_logs (job_id, old_status, new_status, note, changed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    row["status"],
+                    row["status"],
+                    f"Basvuru sonucu guncellendi: {new_outcome}",
+                    now_iso,
+                ),
+            )
+            return new_outcome
+
+    def add_stage_note(
+        self,
+        job_id: int,
+        note: str,
+        date_str: str | None = None,
+    ) -> list[dict[str, str]]:
+        """
+        Append a chronological stage progress entry to jobs.stage_history JSON list.
+        Returns the updated stage_history list.
+        """
+        clean_note = clean_whitespace(note)
+        if not clean_note:
+            raise ValueError("Asama notu bos olamaz.")
+
+        entry_date = date_str or datetime.now().strftime("%Y-%m-%d")
+        now_iso = utc_now_iso()
+
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, stage_history FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"Ilan bulunamadi: id={job_id}")
+
+            try:
+                history = json.loads(row["stage_history"] or "[]")
+                if not isinstance(history, list):
+                    history = []
+            except Exception:
+                history = []
+
+            history.append({"date": entry_date, "note": clean_note})
+            conn.execute(
+                "UPDATE jobs SET stage_history = ? WHERE id = ?",
+                (json.dumps(history, ensure_ascii=False), job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO application_logs (job_id, old_status, new_status, note, changed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (job_id, row["status"], row["status"], f"Asama eklendi ({entry_date}): {clean_note}", now_iso),
+            )
+            return history
+
     def get_existing_dedup_keys(self) -> set[str]:
         """Return all dedup_key values currently stored in jobs."""
         with self.get_connection() as conn:
@@ -547,13 +646,18 @@ class DBManager:
                     SUM(CASE WHEN status = 'NEW' THEN 1 ELSE 0 END) AS new_count,
                     SUM(CASE WHEN status = 'NEW' AND COALESCE(match_score, 0) >= 70 THEN 1 ELSE 0 END) AS high_match_count,
                     SUM(CASE WHEN status = 'APPLIED' THEN 1 ELSE 0 END) AS applied_count,
-                    SUM(CASE WHEN status IN ('REJECTED', 'BLACKLISTED') OR (status = 'NEW' AND COALESCE(match_score, 0) = 0) THEN 1 ELSE 0 END) AS rejected_count
+                    SUM(CASE WHEN status = 'REJECTED' THEN 1 ELSE 0 END) AS unapplied_count,
+                    SUM(CASE WHEN status = 'APPLIED' AND COALESCE(application_outcome, 'ONGOING') = 'COMPANY_REJECTED' THEN 1 ELSE 0 END) AS company_rejected_count
                 FROM jobs
                 """
             ).fetchone()
+            unapplied = int(row["unapplied_count"] or 0)
+            company_rejected = int(row["company_rejected_count"] or 0)
             return {
                 "new_count": int(row["new_count"] or 0),
                 "high_match_count": int(row["high_match_count"] or 0),
                 "applied_count": int(row["applied_count"] or 0),
-                "rejected_count": int(row["rejected_count"] or 0),
+                "unapplied_count": unapplied,
+                "company_rejected_count": company_rejected,
+                "rejected_count": unapplied,
             }
