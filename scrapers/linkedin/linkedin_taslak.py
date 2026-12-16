@@ -9,6 +9,8 @@ skips known DB entries (`dedup_key` / `url`), and supports Mode 1 (Daily 48h) & 
 from __future__ import annotations
 
 import argparse
+import logging
+import os
 import random
 import re
 import sys
@@ -36,17 +38,25 @@ from scrapers.kariyernet.kariyernet_taslak import (
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-SEARCH_TERMS = ["Stajyer", "Intern"]
+SEARCH_TERMS = ["Stajyer OR Intern"]
 LOCATION = "Istanbul, Turkey"
 
 DAILY_HOURS_OLD = 48
-DAILY_RESULTS_WANTED = 25
+DAILY_RESULTS_WANTED = 10
 
 BACKFILL_HOURS_OLD = 720
 BACKFILL_RESULTS_WANTED = 40
 
 DELAY_MIN_SECONDS = 25.0
 DELAY_MAX_SECONDS = 35.0
+
+LAST_RUN_META: dict[str, Any] = {
+    "status": "SUCCESS",
+    "http_status": None,
+    "reason": "",
+}
+
+AUTHWALL_URL_MARKERS = ("/authwall", "/login", "/uas/login", "session_redirect", "/checkpoint/")
 
 DETAIL_DELAY_MIN_SECONDS = 4.0
 DETAIL_DELAY_MAX_SECONDS = 7.0
@@ -128,6 +138,22 @@ def is_internship_job(title: str, job_type: str | None) -> bool:
     return False
 
 
+class _JobspyRateLimitHandler(logging.Handler):
+    """Captures HTTP 429 / block messages logged by jobspy.linkedin without exceptions."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.rate_limited = False
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+        lower = msg.lower()
+        if "429" in lower or "blocked" in lower or "throttled" in lower:
+            self.rate_limited = True
+            self.messages.append(msg)
+
+
 def fetch_all_jobs(backfill: bool = False) -> tuple[pd.DataFrame, dict[str, int]]:
     """Run scrape_jobs for each broad internship search term and return combined DataFrame + counts."""
     hours_old = BACKFILL_HOURS_OLD if backfill else DAILY_HOURS_OLD
@@ -135,12 +161,20 @@ def fetch_all_jobs(backfill: bool = False) -> tuple[pd.DataFrame, dict[str, int]
     mode_label = "MOD 2 (BACKFILL - 30 GUN)" if backfill else "MOD 1 (GUNLUK 48 SAAT)"
     print(f"[LINKEDIN] Calisma Modu: {mode_label} | hours_old={hours_old} | results_wanted={results_wanted}")
 
+    proxy = os.getenv("LINKEDIN_PROXY", "").strip()
+    scrape_kwargs: dict[str, Any] = {}
+    if proxy:
+        scrape_kwargs["proxies"] = [proxy]
+
+    jobspy_logger = logging.getLogger("jobspy.linkedin")
     frames: list[pd.DataFrame] = []
     term_counts: dict[str, int] = {}
+    any_rate_limited = False
 
     for idx, term in enumerate(SEARCH_TERMS):
         print(f"[{idx + 1}/{len(SEARCH_TERMS)}] Araniyor: '{term}' | Lokasyon: '{LOCATION}' ...")
-        rate_limited = False
+        handler = _JobspyRateLimitHandler()
+        jobspy_logger.addHandler(handler)
         try:
             df_term = scrape_jobs(
                 site_name=["linkedin"],
@@ -149,23 +183,26 @@ def fetch_all_jobs(backfill: bool = False) -> tuple[pd.DataFrame, dict[str, int]
                 hours_old=hours_old,
                 results_wanted=results_wanted,
                 linkedin_fetch_description=False,
+                **scrape_kwargs,
             )
             count = len(df_term) if df_term is not None else 0
             term_counts[term] = count
             print(f"  -> Bulunan ilan sayisi: {count}")
             if df_term is not None and not df_term.empty:
                 frames.append(df_term)
-            elif idx == 0:
-                rate_limited = True
         except Exception as exc:
             term_counts[term] = 0
             print(f"  -> HATA ('{term}'): {type(exc).__name__}: {exc}")
-            if "429" in str(exc) or idx == 0:
-                rate_limited = True
+            if "429" in str(exc):
+                handler.rate_limited = True
+        finally:
+            jobspy_logger.removeHandler(handler)
 
-        if rate_limited and idx < len(SEARCH_TERMS) - 1:
-            print("[LINKEDIN UYARI] Rate limit (429) algilandi, IP sogumasi icin erken cikildi.")
-            break
+        if handler.rate_limited:
+            any_rate_limited = True
+            if idx < len(SEARCH_TERMS) - 1:
+                print("[LINKEDIN UYARI] Rate limit (429) algilandi, IP sogumasi icin erken cikildi.")
+                break
 
         if idx < len(SEARCH_TERMS) - 1:
             delay = random.uniform(DELAY_MIN_SECONDS, DELAY_MAX_SECONDS)
@@ -173,9 +210,23 @@ def fetch_all_jobs(backfill: bool = False) -> tuple[pd.DataFrame, dict[str, int]
             time.sleep(delay)
 
     if not frames:
+        LAST_RUN_META.update(
+            {
+                "status": "BLOCKED" if any_rate_limited else "SUCCESS",
+                "http_status": 429 if any_rate_limited else 200,
+                "reason": "jobspy 429 rate-limit (0 sonuc)" if any_rate_limited else "",
+            }
+        )
         return pd.DataFrame(), term_counts
 
     combined = pd.concat(frames, ignore_index=True)
+    LAST_RUN_META.update(
+        {
+            "status": "PARTIAL" if any_rate_limited else "SUCCESS",
+            "http_status": 429 if any_rate_limited else 200,
+            "reason": "jobspy kismi 429 rate-limit" if any_rate_limited else "",
+        }
+    )
     return combined, term_counts
 
 
@@ -207,18 +258,45 @@ def fetch_linkedin_detail_description(
     """
     Fetch full description for a single LinkedIn candidate URL.
     Returns (description_or_none, rate_limited_or_blocked).
-    Never raises on network/HTTP errors (graceful degradation).
+    Treats HTTP 429, 403, 999, and authwall/login redirects as blocked and logs diagnostic details.
     """
     if not url:
         return None, False
     try:
         resp = session.get(url, headers=DETAIL_HEADERS, timeout=DETAIL_REQUEST_TIMEOUT)
-        if resp.status_code in (429, 403):
+        final_url = str(getattr(resp, "url", url) or url)
+        body = resp.text or ""
+
+        if resp.status_code in (429, 403, 999):
+            print(
+                f"  [LINKEDIN DETAY] Engellendi | HTTP {resp.status_code} | "
+                f"URL: {final_url} | Boyut: {len(body)} kr"
+            )
             return None, True
+
+        if any(marker in final_url.lower() for marker in AUTHWALL_URL_MARKERS):
+            print(
+                f"  [LINKEDIN DETAY] Authwall/Login yonlendirmesi | HTTP {resp.status_code} | "
+                f"Final URL: {final_url} | Boyut: {len(body)} kr"
+            )
+            return None, True
+
         if resp.status_code != 200:
+            print(
+                f"  [LINKEDIN DETAY] Beklenmeyen HTTP {resp.status_code} | "
+                f"Final URL: {final_url} | Boyut: {len(body)} kr"
+            )
             return None, False
-        return parse_linkedin_detail_html(resp.text), False
-    except Exception:
+
+        parsed = parse_linkedin_detail_html(body)
+        if not parsed:
+            print(
+                f"  [LINKEDIN DETAY] Selector eslesmedi | HTTP 200 | "
+                f"Final URL: {final_url} | Boyut: {len(body)} kr"
+            )
+        return parsed, False
+    except Exception as exc:
+        print(f"  [LINKEDIN DETAY] Istek hatasi: {type(exc).__name__}: {exc} | URL: {url}")
         return None, False
 
 
@@ -230,7 +308,7 @@ def enrich_candidates_with_details(
 ) -> int:
     """
     Stage 2: Fetch detail descriptions only for accepted new candidates (up to max_details).
-    Stops gracefully on HTTP 429 or 403 without raising. Returns count of enriched jobs.
+    Stops gracefully on HTTP 429/403/999 or authwall without raising. Returns count of enriched jobs.
     """
     targets = [c for c in candidates if not c.get("description") and c.get("url")][:max_details]
     if not targets:
@@ -245,7 +323,7 @@ def enrich_candidates_with_details(
             desc, blocked = fetch_linkedin_detail_description(sess, job["url"])
             if blocked:
                 print(
-                    "[LINKEDIN DETAY UYARI] HTTP 429/403 algilandi, kalan adaylar icin detay cekimi durduruldu."
+                    "[LINKEDIN DETAY UYARI] HTTP 429/403/999 veya authwall algilandi, kalan adaylar icin detay cekimi durduruldu."
                 )
                 break
             if desc:

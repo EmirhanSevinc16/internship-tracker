@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import sys
 import tempfile
 import unittest
@@ -17,11 +19,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from agents.scorer_agent import score_single_job
 from core.api_app import create_api_app
 from core.db_manager import DBManager
 from core.normalizer import normalize_company, tr_lower
+from orchestrator import acquire_run_lock, evaluate_exit_code
 from scrapers.linkedin.linkedin_taslak import (
+    _JobspyRateLimitHandler,
     enrich_candidates_with_details,
+    fetch_linkedin_detail_description,
     parse_linkedin_detail_html,
 )
 
@@ -315,6 +321,129 @@ class TestDBAndDedup(unittest.TestCase):
         self.assertEqual(st3, 200)
         self.assertEqual(len(data3["stage_history"]), 1)
         self.assertEqual(data3["stage_history"][0]["note"], "Teknik mülakat tamamlandı")
+
+    def test_linkedin_detail_999_and_authwall_blocking(self) -> None:
+        mock_sess = MagicMock()
+        mock_sess.get.return_value = MagicMock(
+            status_code=999,
+            url="https://www.linkedin.com/jobs/view/123",
+            text="blocked",
+        )
+        desc, blocked = fetch_linkedin_detail_description(mock_sess, "https://www.linkedin.com/jobs/view/123")
+        self.assertIsNone(desc)
+        self.assertTrue(blocked)
+
+        mock_sess.get.return_value = MagicMock(
+            status_code=200,
+            url="https://www.linkedin.com/authwall?trk=abc",
+            text="<html>Sign in</html>",
+        )
+        desc2, blocked2 = fetch_linkedin_detail_description(mock_sess, "https://www.linkedin.com/jobs/view/456")
+        self.assertIsNone(desc2)
+        self.assertTrue(blocked2)
+
+    def test_jobspy_rate_limit_handler(self) -> None:
+        logger = logging.getLogger("jobspy.linkedin")
+        handler = _JobspyRateLimitHandler()
+        logger.addHandler(handler)
+        try:
+            logger.error("response status code 429 (blocked: use a proxy)")
+        finally:
+            logger.removeHandler(handler)
+        self.assertTrue(handler.rate_limited)
+        self.assertEqual(len(handler.messages), 1)
+
+    def test_scorer_503_backoff_and_model_fallback(self) -> None:
+        mock_client = MagicMock()
+        good_json = json.dumps(
+            {
+                "role_score": 50,
+                "work_model_score": 18,
+                "location_score": 14,
+                "eligibility_score": 8,
+                "total_score": 90,
+                "top_positive": "Veri Analitigi Rolu",
+                "top_negative": "Belirgin Eksi Yok",
+                "reason": "Tam uyumlu ilan.",
+            }
+        )
+        ok_resp = MagicMock(text=good_json)
+        # 4 calls fail on model 1 (1 initial + 3 retries) with 503, then model 2 succeeds
+        err_503 = RuntimeError("503 UNAVAILABLE: high demand")
+        mock_client.models.generate_content.side_effect = [err_503, err_503, err_503, err_503, ok_resp]
+
+        sleeps: list[float] = []
+        job = {
+            "id": 1,
+            "title": "Data Analyst Intern",
+            "company": "Test Co",
+            "location": "Maltepe, Istanbul",
+            "work_model": "Hybrid",
+            "employment_type": "Intern",
+            "platforms_json": '["LinkedIn"]',
+            "deadline": None,
+            "short_description": None,
+            "description": "Python, SQL, Power BI internship in Maltepe.",
+        }
+        res, used_model = score_single_job(mock_client, "sys", job, sleep_fn=sleeps.append)
+        self.assertEqual(used_model, "gemini-3.1-flash-lite")
+        self.assertEqual(res["total_score"], 90)
+        self.assertEqual(len(sleeps), 3)
+
+    def test_pending_detail_lifecycle_and_re_enrichment(self) -> None:
+        jid, _ = self.db.upsert_job(
+            {
+                "title": "BI Intern",
+                "company": "Detail Co",
+                "url": "https://www.linkedin.com/jobs/view/777",
+                "platform": "LinkedIn",
+                "description": None,
+            }
+        )
+        self.db.update_job_status(jid, "PENDING_DETAIL", note="Detay eksik")
+        self.assertEqual(self.db.get_job_by_id(jid)["status"], "PENDING_DETAIL")
+
+        # Sonraki kosuda detay geldiginde otomatik UNSCORED'a donmeli
+        jid2, action = self.db.upsert_job(
+            {
+                "title": "BI Intern",
+                "company": "Detail Co",
+                "url": "https://www.linkedin.com/jobs/view/777",
+                "platform": "LinkedIn",
+                "description": "Tam is tanimi artik mevcut.",
+            }
+        )
+        self.assertEqual(jid2, jid)
+        self.assertEqual(action, "merged")
+        row = self.db.get_job_by_id(jid)
+        self.assertEqual(row["status"], "UNSCORED")
+        self.assertEqual(row["description"], "Tam is tanimi artik mevcut.")
+
+    def test_orchestrator_all_blocked_exit_code_and_lock(self) -> None:
+        self.assertEqual(
+            evaluate_exit_code([{"status": "BLOCKED"}, {"status": "BLOCKED"}, {"status": "FAILED"}]),
+            1,
+        )
+        self.assertEqual(
+            evaluate_exit_code([{"status": "BLOCKED"}, {"status": "SUCCESS"}, {"status": "PARTIAL"}]),
+            0,
+        )
+
+        lock_path = Path(self.tmp_dir.name) / "test.lock"
+        with acquire_run_lock(lock_path=lock_path, stale_seconds=3600):
+            self.assertTrue(lock_path.exists())
+            with self.assertRaises(RuntimeError):
+                with acquire_run_lock(lock_path=lock_path, stale_seconds=3600):
+                    pass
+        self.assertFalse(lock_path.exists())
+
+        # Eski/takili lock otomatik temizlenmeli
+        lock_path.write_text("stale", encoding="utf-8")
+        old_ts = os.path.getmtime(lock_path) - 9999
+        os.utime(lock_path, (old_ts, old_ts))
+        with acquire_run_lock(lock_path=lock_path, stale_seconds=60):
+            self.assertTrue(lock_path.exists())
+        self.assertFalse(lock_path.exists())
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from core.normalizer import (
 
 VALID_STATUSES = {
     "UNSCORED",
+    "PENDING_DETAIL",
     "NEW",
     "SAVED",
     "APPLIED",
@@ -242,6 +243,9 @@ class DBManager:
 
             if existing is not None:
                 merged = merge_job_fields(existing, job, now_iso)
+                new_status = existing["status"]
+                if new_status == "PENDING_DETAIL" and merged["description"]:
+                    new_status = "UNSCORED"
                 conn.execute(
                     """
                     UPDATE jobs SET
@@ -255,6 +259,7 @@ class DBManager:
                         platforms_json = ?,
                         urls_json = ?,
                         raw_metadata_json = ?,
+                        status = ?,
                         last_seen_at = ?
                     WHERE id = ?
                     """,
@@ -269,6 +274,7 @@ class DBManager:
                         merged["platforms_json"],
                         merged["urls_json"],
                         merged["raw_metadata_json"],
+                        new_status,
                         merged["last_seen_at"],
                         existing["id"],
                     ),
@@ -371,7 +377,7 @@ class DBManager:
                 raise LookupError(f"Ilan bulunamadi: id={job_id}")
 
             old_status = row["status"]
-            new_status = "NEW" if old_status == "UNSCORED" else old_status
+            new_status = "NEW" if old_status in ("UNSCORED", "PENDING_DETAIL") else old_status
 
             conn.execute(
                 """
@@ -407,7 +413,7 @@ class DBManager:
                 raise LookupError(f"Ilan bulunamadi: id={job_id}")
 
             old_status = row["status"]
-            new_status = "NEW" if old_status == "UNSCORED" else old_status
+            new_status = "NEW" if old_status in ("UNSCORED", "PENDING_DETAIL") else old_status
 
             conn.execute(
                 """

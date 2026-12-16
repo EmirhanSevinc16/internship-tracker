@@ -34,6 +34,12 @@ MAX_PAGES = 20
 PAGE_DELAY_SECONDS = 2.0
 REQUEST_TIMEOUT = 20
 
+LAST_RUN_META: dict[str, Any] = {
+    "status": "SUCCESS",
+    "http_status": None,
+    "reason": "",
+}
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -132,11 +138,26 @@ def fetch_youthall_jobs() -> tuple[list[dict[str, str]], int]:
                 print(f"  -> HTTP Durum Kodu: {resp.status_code}")
             except requests.RequestException as exc:
                 print(f"  -> Istek hatasi: {type(exc).__name__}: {exc}")
+                LAST_RUN_META.update(
+                    {
+                        "status": "BLOCKED" if not all_jobs else "PARTIAL",
+                        "http_status": None,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    }
+                )
                 break
 
             if resp.status_code != 200:
                 print(f"  -> Beklenmeyen HTTP durum kodu ({resp.status_code}), durduruluyor.")
+                LAST_RUN_META.update(
+                    {
+                        "status": "BLOCKED" if not all_jobs else "PARTIAL",
+                        "http_status": resp.status_code,
+                        "reason": f"HTTP {resp.status_code}",
+                    }
+                )
                 break
+            LAST_RUN_META.update({"status": "SUCCESS", "http_status": 200, "reason": ""})
 
             page_jobs = parse_job_cards(resp.text)
             pages_scanned += 1

@@ -48,6 +48,12 @@ MAX_PAGES_BACKFILL = 50
 DETAIL_DELAY_SECONDS = 1.5
 REQUEST_TIMEOUT = 20
 
+LAST_RUN_META: dict[str, Any] = {
+    "status": "SUCCESS",
+    "http_status": None,
+    "reason": "",
+}
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -312,7 +318,41 @@ def fetch_jobs(
       so detail pages are never fetched for known listings.
     """
     exclude_rules = load_exclude_rules(KEYWORDS_FILE)
-    raw_jobs, _ = fetch_kariyernet_jobs(backfill=backfill)
+    raw_jobs, last_status = fetch_kariyernet_jobs(backfill=backfill)
+
+    if last_status in (403, 429, 503) or last_status is None:
+        if not raw_jobs:
+            LAST_RUN_META.update(
+                {
+                    "status": "BLOCKED",
+                    "http_status": last_status,
+                    "reason": f"HTTP {last_status} engeli veya erisim hatasi",
+                }
+            )
+        else:
+            LAST_RUN_META.update(
+                {
+                    "status": "PARTIAL",
+                    "http_status": last_status,
+                    "reason": f"Kismi cekim sonrasi HTTP {last_status}",
+                }
+            )
+    elif last_status != 200:
+        LAST_RUN_META.update(
+            {
+                "status": "BLOCKED" if not raw_jobs else "PARTIAL",
+                "http_status": last_status,
+                "reason": f"Beklenmeyen HTTP {last_status}",
+            }
+        )
+    else:
+        LAST_RUN_META.update(
+            {
+                "status": "SUCCESS",
+                "http_status": 200,
+                "reason": "",
+            }
+        )
 
     date_filtered_out = 0
     excluded_by_keyword = 0

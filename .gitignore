@@ -9,11 +9,12 @@ profile/master_profile.md
 profile/scoring_rubric.md
 profile/boycott_list.md
 
-# SQLite databases & WAL sidecar files
-data/*.db
-data/*.db-wal
-data/*.db-shm
-data/*.db.tmp
+# SQLite databases, backups & WAL sidecar files
+data/*.db*
+data/*.bak*
+
+# Local daily scheduler logs & lock files
+logs/
 
 # Python caches & virtual environments
 __pycache__/

@@ -1,9 +1,10 @@
 name: Daily Internship Scrape
 
 on:
-  schedule:
-    # 13:20 UTC = 16:20 GMT+3 -> ~11h 40m ortalama CI kuyruk gecikmesi ile 02:00-06:00 GMT+3 hedef penceresi
-    - cron: '20 13 * * *'
+  # Yerel Windows Task Scheduler'a gecildigi icin GitHub Actions cron devre disi birakildi
+  # (Google Drive uzerindeki SQLite DB'ye eszamanli yazma cakismasini onlemek icin).
+  # schedule:
+  #   - cron: '20 13 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -31,7 +32,8 @@ jobs:
 
       - name: Run orchestrator (Pull -> Scrape -> Score -> Push)
         env:
+          PYTHONUNBUFFERED: "1"
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SCORER_PROFILE_BUNDLE: ${{ secrets.SCORER_PROFILE_BUNDLE }}
-        run: python orchestrator.py
+        run: python -u orchestrator.py

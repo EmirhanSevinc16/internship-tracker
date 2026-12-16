@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -45,6 +46,9 @@ MODEL_FALLBACK_CHAIN = [
 ]
 STANDARD_DELAY_SECONDS = 4.5
 FALLBACK_25_DELAY_SECONDS = 13.0
+RETRY_BACKOFF_SCHEDULE = (2.0, 5.0, 12.0)
+RETRYABLE_CODES = (429, 500, 503, 504)
+RETRYABLE_TOKENS = ("429", "500", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED")
 
 
 class JobScoreOutput(BaseModel):
@@ -161,80 +165,112 @@ def build_job_prompt(job: dict[str, Any]) -> str:
     )
 
 
-def is_fallback_error(exc: Exception) -> bool:
-    """Return True if exception is a 429 rate-limit or 404 model-not-found error."""
-    if isinstance(exc, APIError):
-        if exc.code in (429, 404):
-            return True
+def is_not_found_error(exc: Exception) -> bool:
+    """Return True if exception indicates an unavailable/404 model name."""
+    if isinstance(exc, APIError) and exc.code == 404:
+        return True
     msg = str(exc)
-    return any(tok in msg for tok in ("429", "404", "RESOURCE_EXHAUSTED", "NOT_FOUND"))
+    return "404" in msg or "NOT_FOUND" in msg
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    """Return True if exception is a transient 429/500/503/504 API error."""
+    if isinstance(exc, APIError) and exc.code in RETRYABLE_CODES:
+        return True
+    msg = str(exc)
+    return any(tok in msg for tok in RETRYABLE_TOKENS)
+
+
+def is_fallback_error(exc: Exception) -> bool:
+    """Return True if exception should trigger retry or fallback to next model."""
+    return is_not_found_error(exc) or is_retryable_error(exc)
 
 
 def score_single_job(
     client: genai.Client,
     system_instruction: str,
     job: dict[str, Any],
+    sleep_fn: Any = time.sleep,
 ) -> tuple[dict[str, Any], str]:
-    """Call Gemini with model fallback chain and enforce hard-cap rules."""
+    """
+    Call Gemini with per-model exponential backoff + jitter (2s, 5s, 12s) on 429/500/503/504,
+    falling back across MODEL_FALLBACK_CHAIN when retries are exhausted or on 404.
+    """
     prompt = build_job_prompt(job)
     last_exc: Exception | None = None
 
     for model_name in MODEL_FALLBACK_CHAIN:
-        try:
-            if model_name == "gemini-2.5-flash":
-                print(f"    [FALLBACK] {model_name} kullaniliyor, {FALLBACK_25_DELAY_SECONDS}s bekleniyor...")
-                time.sleep(FALLBACK_25_DELAY_SECONDS)
+        max_attempts = len(RETRY_BACKOFF_SCHEDULE) + 1
+        for attempt in range(max_attempts):
+            try:
+                if model_name == "gemini-2.5-flash" and attempt == 0:
+                    print(f"    [FALLBACK] {model_name} kullaniliyor, {FALLBACK_25_DELAY_SECONDS}s bekleniyor...")
+                    sleep_fn(FALLBACK_25_DELAY_SECONDS)
 
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    response_mime_type="application/json",
-                    response_schema=JobScoreOutput,
-                    temperature=0.1,
-                ),
-            )
-            parsed = json.loads(response.text)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        response_mime_type="application/json",
+                        response_schema=JobScoreOutput,
+                        temperature=0.1,
+                    ),
+                )
+                parsed = json.loads(response.text)
 
-            role_score = max(0, min(55, int(parsed["role_score"])))
-            work_score = max(0, min(20, int(parsed["work_model_score"])))
-            loc_score = max(0, min(15, int(parsed["location_score"])))
-            elig_score = max(0, min(10, int(parsed["eligibility_score"])))
-            total_score = max(0, min(100, int(parsed["total_score"])))
+                role_score = max(0, min(55, int(parsed["role_score"])))
+                work_score = max(0, min(20, int(parsed["work_model_score"])))
+                loc_score = max(0, min(15, int(parsed["location_score"])))
+                elig_score = max(0, min(10, int(parsed["eligibility_score"])))
+                total_score = max(0, min(100, int(parsed["total_score"])))
 
-            # Zorunlu guvenlik kilidi: role_score < 25 -> total_score <= 45
-            if role_score < 25:
-                total_score = min(total_score, 45)
+                # Zorunlu guvenlik kilidi: role_score < 25 -> total_score <= 45
+                if role_score < 25:
+                    total_score = min(total_score, 45)
 
-            top_positive = str(parsed["top_positive"]).strip()
-            top_negative = str(parsed["top_negative"]).strip()
-            reason = str(parsed["reason"]).strip()
+                top_positive = str(parsed["top_positive"]).strip()
+                top_negative = str(parsed["top_negative"]).strip()
+                reason = str(parsed["reason"]).strip()
 
-            if total_score == 0:
-                top_positive = "Değerlendirme Dışı"
+                if total_score == 0:
+                    top_positive = "Değerlendirme Dışı"
 
-            has_desc = bool((job.get("description") or "").strip())
-            if not has_desc and total_score > 0:
-                top_negative = "Detay Metni Eksik"
+                has_desc = bool((job.get("description") or "").strip())
+                if not has_desc and total_score > 0:
+                    top_negative = "Detay Metni Eksik"
 
-            return {
-                "role_score": role_score,
-                "work_model_score": work_score,
-                "location_score": loc_score,
-                "eligibility_score": elig_score,
-                "total_score": total_score,
-                "top_positive": top_positive,
-                "top_negative": top_negative,
-                "reason": reason,
-            }, model_name
+                return {
+                    "role_score": role_score,
+                    "work_model_score": work_score,
+                    "location_score": loc_score,
+                    "eligibility_score": elig_score,
+                    "total_score": total_score,
+                    "top_positive": top_positive,
+                    "top_negative": top_negative,
+                    "reason": reason,
+                }, model_name
 
-        except Exception as exc:
-            last_exc = exc
-            if is_fallback_error(exc):
-                print(f"    [MODEL UYARI] {model_name} hata verdi ({type(exc).__name__}), sonraki modele geciliyor...")
-                continue
-            raise
+            except Exception as exc:
+                last_exc = exc
+                if is_not_found_error(exc):
+                    print(f"    [MODEL UYARI] {model_name} bulunamadi (404), sonraki modele geciliyor...")
+                    break
+                if is_retryable_error(exc):
+                    if attempt < len(RETRY_BACKOFF_SCHEDULE):
+                        wait_s = RETRY_BACKOFF_SCHEDULE[attempt] + random.uniform(0.0, 1.5)
+                        print(
+                            f"    [RETRY {attempt + 1}/{len(RETRY_BACKOFF_SCHEDULE)}] {model_name} "
+                            f"gecici hata ({type(exc).__name__}), {wait_s:.1f}s bekleniyor..."
+                        )
+                        sleep_fn(wait_s)
+                        continue
+                    print(
+                        f"    [MODEL UYARI] {model_name} denemeleri tukendi ({type(exc).__name__}), "
+                        "sonraki modele geciliyor..."
+                    )
+                    break
+                raise
 
     raise RuntimeError(f"Tum fallback modelleri basarisiz oldu: {last_exc}")
 
@@ -274,7 +310,21 @@ def run_scorer(
         return 0
 
     scored_results: list[dict[str, Any]] = []
+    deferred_count = 0
     for idx, job in enumerate(unscored_jobs, start=1):
+        if not (job.get("description") or "").strip():
+            db.update_job_status(
+                job["id"],
+                "PENDING_DETAIL",
+                note="Detay metni bos; sonraki kosuda detay cekimi yeniden denenecek.",
+            )
+            deferred_count += 1
+            print(
+                f"[{idx}/{len(unscored_jobs)}] Ertelendi (PENDING_DETAIL): "
+                f"#{job['id']} {job['title']} | {job['company']} (detay metni eksik)"
+            )
+            continue
+
         print(f"[{idx}/{len(unscored_jobs)}] Puanlaniyor: #{job['id']} {job['title']} | {job['company']}")
         try:
             res, used_model = score_single_job(client, system_instruction, job)
