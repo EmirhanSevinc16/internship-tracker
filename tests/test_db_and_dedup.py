@@ -12,18 +12,20 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from agents.scorer_agent import score_single_job
+from agents.scorer_agent import is_pending_detail_expired, run_scorer, score_single_job
 from core.api_app import create_api_app
 from core.db_manager import DBManager
 from core.normalizer import normalize_company, tr_lower
 from orchestrator import acquire_run_lock, evaluate_exit_code
+from scrapers.linkedin import linkedin_taslak as li_mod
 from scrapers.linkedin.linkedin_taslak import (
     _JobspyRateLimitHandler,
     enrich_candidates_with_details,
@@ -444,6 +446,86 @@ class TestDBAndDedup(unittest.TestCase):
         with acquire_run_lock(lock_path=lock_path, stale_seconds=60):
             self.assertTrue(lock_path.exists())
         self.assertFalse(lock_path.exists())
+
+    def test_linkedin_detail_blocked_sets_partial_meta(self) -> None:
+        import pandas as pd
+
+        sample_df = pd.DataFrame(
+            [
+                {
+                    "title": "Data Analyst Intern",
+                    "company": "Mock Corp",
+                    "location": "Istanbul",
+                    "job_url": "https://www.linkedin.com/jobs/view/999111",
+                    "job_type": "internship",
+                    "description": None,
+                }
+            ]
+        )
+        li_mod.LAST_RUN_META.update({"status": "SUCCESS", "http_status": 200, "reason": ""})
+
+        def fake_enrich(candidates, **kwargs):
+            li_mod.LAST_DETAIL_BLOCKED = True
+            return 0
+
+        with patch.object(li_mod, "fetch_all_jobs", return_value=(sample_df, {"Stajyer OR Intern": 1})), patch.object(
+            li_mod, "enrich_candidates_with_details", side_effect=fake_enrich
+        ):
+            jobs = li_mod.fetch_jobs(backfill=False, fetch_details=True)
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(li_mod.LAST_RUN_META["status"], "PARTIAL")
+        self.assertIn("Detay cekimi", li_mod.LAST_RUN_META["reason"])
+
+    def test_pending_detail_3_day_timeout_and_filter(self) -> None:
+        jid, _ = self.db.upsert_job(
+            {
+                "title": "Data Science Intern",
+                "company": "Timeout Co",
+                "location": "Maltepe, Istanbul",
+                "url": "https://www.linkedin.com/jobs/view/888777",
+                "platform": "LinkedIn",
+                "description": None,
+            }
+        )
+        mock_client = MagicMock()
+        scored_resp = MagicMock(
+            text=json.dumps(
+                {
+                    "role_score": 48,
+                    "work_model_score": 12,
+                    "location_score": 14,
+                    "eligibility_score": 7,
+                    "total_score": 81,
+                    "top_positive": "Veri Bilimi Rolu",
+                    "top_negative": "Belirsiz",
+                    "reason": "Basliktan muhafazakar puanlandi.",
+                }
+            )
+        )
+        mock_client.models.generate_content.return_value = scored_resp
+
+        # 1. Yeni (0 gunluk) bos detayli ilan -> PENDING_DETAIL'e alinmali, LLM cagirilmamali
+        count_fresh = run_scorer(db_path=self.db_path, client=mock_client, sleep_fn=lambda _: None)
+        self.assertEqual(count_fresh, 0)
+        self.assertEqual(mock_client.models.generate_content.call_count, 0)
+        self.assertEqual(self.db.get_job_by_id(jid)["status"], "PENDING_DETAIL")
+        self.assertEqual(self.db.get_dashboard_metrics()["pending_detail_count"], 1)
+        self.assertEqual(len(self.db.get_jobs_filtered(status="PENDING_DETAIL", min_score=0)), 1)
+        self.assertFalse(is_pending_detail_expired(self.db.get_job_by_id(jid)))
+
+        # 2. first_seen_at 4 gun onceye cekildiginde -> zaman asimi dolar ve basliktan puanlanir
+        four_days_ago = (datetime.now(timezone.utc) - timedelta(days=4)).replace(microsecond=0).isoformat()
+        with self.db.get_connection() as conn:
+            conn.execute("UPDATE jobs SET first_seen_at = ? WHERE id = ?", (four_days_ago, jid))
+
+        self.assertTrue(is_pending_detail_expired(self.db.get_job_by_id(jid)))
+        count_expired = run_scorer(db_path=self.db_path, client=mock_client, sleep_fn=lambda _: None)
+        self.assertEqual(count_expired, 1)
+        row = self.db.get_job_by_id(jid)
+        self.assertEqual(row["status"], "NEW")
+        self.assertEqual(row["top_negative"], "Detay Metni Eksik")
+        self.assertEqual(row["match_score"], 81.0)
 
 
 if __name__ == "__main__":

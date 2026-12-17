@@ -653,7 +653,8 @@ class DBManager:
                     SUM(CASE WHEN status = 'NEW' AND COALESCE(match_score, 0) >= 70 THEN 1 ELSE 0 END) AS high_match_count,
                     SUM(CASE WHEN status = 'APPLIED' THEN 1 ELSE 0 END) AS applied_count,
                     SUM(CASE WHEN status = 'REJECTED' THEN 1 ELSE 0 END) AS unapplied_count,
-                    SUM(CASE WHEN status = 'APPLIED' AND COALESCE(application_outcome, 'ONGOING') = 'COMPANY_REJECTED' THEN 1 ELSE 0 END) AS company_rejected_count
+                    SUM(CASE WHEN status = 'APPLIED' AND COALESCE(application_outcome, 'ONGOING') = 'COMPANY_REJECTED' THEN 1 ELSE 0 END) AS company_rejected_count,
+                    SUM(CASE WHEN status = 'PENDING_DETAIL' THEN 1 ELSE 0 END) AS pending_detail_count
                 FROM jobs
                 """
             ).fetchone()
@@ -665,5 +666,6 @@ class DBManager:
                 "applied_count": int(row["applied_count"] or 0),
                 "unapplied_count": unapplied,
                 "company_rejected_count": company_rejected,
+                "pending_detail_count": int(row["pending_detail_count"] or 0),
                 "rejected_count": unapplied,
             }

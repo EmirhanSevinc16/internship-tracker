@@ -55,6 +55,7 @@ LAST_RUN_META: dict[str, Any] = {
     "http_status": None,
     "reason": "",
 }
+LAST_DETAIL_BLOCKED: bool = False
 
 AUTHWALL_URL_MARKERS = ("/authwall", "/login", "/uas/login", "session_redirect", "/checkpoint/")
 
@@ -308,8 +309,12 @@ def enrich_candidates_with_details(
 ) -> int:
     """
     Stage 2: Fetch detail descriptions only for accepted new candidates (up to max_details).
-    Stops gracefully on HTTP 429/403/999 or authwall without raising. Returns count of enriched jobs.
+    Stops gracefully on HTTP 429/403/999 or authwall without raising.
+    Updates LAST_DETAIL_BLOCKED so callers (e.g. fetch_jobs) can mark LAST_RUN_META as PARTIAL.
     """
+    global LAST_DETAIL_BLOCKED
+    LAST_DETAIL_BLOCKED = False
+
     targets = [c for c in candidates if not c.get("description") and c.get("url")][:max_details]
     if not targets:
         return 0
@@ -322,6 +327,7 @@ def enrich_candidates_with_details(
         for idx, job in enumerate(targets):
             desc, blocked = fetch_linkedin_detail_description(sess, job["url"])
             if blocked:
+                LAST_DETAIL_BLOCKED = True
                 print(
                     "[LINKEDIN DETAY UYARI] HTTP 429/403/999 veya authwall algilandi, kalan adaylar icin detay cekimi durduruldu."
                 )
@@ -433,6 +439,13 @@ def fetch_jobs(
     details_fetched = 0
     if fetch_details and results:
         details_fetched = enrich_candidates_with_details(results)
+        if LAST_DETAIL_BLOCKED and LAST_RUN_META.get("status") == "SUCCESS":
+            LAST_RUN_META.update(
+                {
+                    "status": "PARTIAL",
+                    "reason": "Detay cekimi 429/403/999 veya authwall ile engellendi",
+                }
+            )
 
     print(
         f"[LINKEDIN OZET] Ham: {raw_count} | Staj disi elenen: {non_intern_count} | "

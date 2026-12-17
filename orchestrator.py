@@ -139,7 +139,7 @@ def run_platform(
     }
 
 
-def retry_pending_details(db: DBManager, max_per_run: int = 10) -> int:
+def retry_pending_details(db: DBManager, max_per_run: int = 3) -> int:
     """Retry detail description fetching for PENDING_DETAIL jobs; promote enriched ones to UNSCORED."""
     pending_jobs = db.list_jobs(status="PENDING_DETAIL")[:max_per_run]
     if not pending_jobs:

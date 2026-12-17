@@ -14,6 +14,7 @@ import os
 import random
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ MODEL_FALLBACK_CHAIN = [
 ]
 STANDARD_DELAY_SECONDS = 4.5
 FALLBACK_25_DELAY_SECONDS = 13.0
+PENDING_DETAIL_TIMEOUT_DAYS = 3
 RETRY_BACKOFF_SCHEDULE = (2.0, 5.0, 12.0)
 RETRYABLE_CODES = (429, 500, 503, 504)
 RETRYABLE_TOKENS = ("429", "500", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED")
@@ -286,48 +288,83 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def is_pending_detail_expired(
+    job: dict[str, Any],
+    now: datetime | None = None,
+    timeout_days: int = PENDING_DETAIL_TIMEOUT_DAYS,
+) -> bool:
+    """Return True if job.first_seen_at is older than or equal to timeout_days."""
+    raw_ts = (job.get("first_seen_at") or "").strip()
+    if not raw_ts:
+        return False
+    try:
+        seen_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if seen_dt.tzinfo is None:
+            seen_dt = seen_dt.replace(tzinfo=timezone.utc)
+        ref_now = now or datetime.now(timezone.utc)
+        return (ref_now - seen_dt) >= timedelta(days=timeout_days)
+    except ValueError:
+        return False
+
+
 def run_scorer(
     limit: int | None = None,
     db_path: str | Path = DB_PATH,
+    client: Any = None,
+    sleep_fn: Any = time.sleep,
 ) -> int:
-    """Score all UNSCORED jobs in the database and return count of scored jobs."""
+    """
+    Score UNSCORED jobs and expired (>= 3 days) PENDING_DETAIL jobs.
+    Fresh jobs with empty description are deferred to PENDING_DETAIL without wasting LLM calls.
+    """
     load_dotenv(PROJECT_ROOT / ".env")
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise EnvironmentError("GEMINI_API_KEY .env icinde veya ortam degiskenlerinde bulunamadi.")
+    if client is None:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            raise EnvironmentError("GEMINI_API_KEY .env icinde veya ortam degiskenlerinde bulunamadi.")
+        client = genai.Client(api_key=api_key)
 
     db = DBManager(db_path)
     system_instruction = load_system_instruction(db)
-    client = genai.Client(api_key=api_key)
 
     unscored_jobs = db.list_jobs(status="UNSCORED")
+    expired_pending = [
+        j for j in db.list_jobs(status="PENDING_DETAIL") if is_pending_detail_expired(j)
+    ]
+    queue = unscored_jobs + expired_pending
     if limit is not None:
-        unscored_jobs = unscored_jobs[:limit]
+        queue = queue[:limit]
 
-    print(f"Puanlanacak UNSCORED ilan sayisi: {len(unscored_jobs)}")
-    if not unscored_jobs:
+    print(
+        f"Puanlama kuyrugu: {len(queue)} ilan "
+        f"(UNSCORED: {len(unscored_jobs)}, 3+ gunluk PENDING_DETAIL: {len(expired_pending)})"
+    )
+    if not queue:
         print("Puanlanacak yeni ilan yok.")
         return 0
 
     scored_results: list[dict[str, Any]] = []
     deferred_count = 0
-    for idx, job in enumerate(unscored_jobs, start=1):
-        if not (job.get("description") or "").strip():
-            db.update_job_status(
-                job["id"],
-                "PENDING_DETAIL",
-                note="Detay metni bos; sonraki kosuda detay cekimi yeniden denenecek.",
-            )
+    for idx, job in enumerate(queue, start=1):
+        has_desc = bool((job.get("description") or "").strip())
+        if not has_desc and not is_pending_detail_expired(job):
+            if job.get("status") != "PENDING_DETAIL":
+                db.update_job_status(
+                    job["id"],
+                    "PENDING_DETAIL",
+                    note="Detay metni bos; sonraki kosuda detay cekimi yeniden denenecek.",
+                )
             deferred_count += 1
             print(
-                f"[{idx}/{len(unscored_jobs)}] Ertelendi (PENDING_DETAIL): "
+                f"[{idx}/{len(queue)}] Ertelendi (PENDING_DETAIL): "
                 f"#{job['id']} {job['title']} | {job['company']} (detay metni eksik)"
             )
             continue
 
-        print(f"[{idx}/{len(unscored_jobs)}] Puanlaniyor: #{job['id']} {job['title']} | {job['company']}")
+        label = " [3G ZAMAN ASIMI - BASLIKTAN]" if not has_desc else ""
+        print(f"[{idx}/{len(queue)}] Puanlaniyor{label}: #{job['id']} {job['title']} | {job['company']}")
         try:
-            res, used_model = score_single_job(client, system_instruction, job)
+            res, used_model = score_single_job(client, system_instruction, job, sleep_fn=sleep_fn)
             db.update_score(
                 job_id=job["id"],
                 score=float(res["total_score"]),
@@ -354,8 +391,8 @@ def run_scorer(
         except Exception as exc:
             print(f"  -> [HATA] #{job['id']} puanlanamadi: {type(exc).__name__}: {exc}")
 
-        if idx < len(unscored_jobs):
-            time.sleep(STANDARD_DELAY_SECONDS)
+        if idx < len(queue):
+            sleep_fn(STANDARD_DELAY_SECONDS)
 
     if not scored_results:
         return 0

@@ -365,40 +365,73 @@ def render_job_card(db: DBManager, job: dict[str, Any]) -> None:
             )
 
         with col_mid:
+            status = job.get("status", "NEW")
+            has_desc = bool((job.get("description") or "").strip())
+            first_seen_date = str(job.get("first_seen_at") or "")[:10]
+
             meta_line = f"{company} • {location}"
             if work_model and work_model != "Unknown":
                 meta_line += f" • {work_model}"
             if job.get("deadline"):
                 meta_line += f" • Son: {html.escape(str(job['deadline']))}"
+            if status == "PENDING_DETAIL" and first_seen_date:
+                meta_line += f" • İlk Görülme: {html.escape(first_seen_date)}"
+
+            if status == "PENDING_DETAIL":
+                badges_html = (
+                    '<span class="sloth-platform-pill">Detay Bekleniyor</span>'
+                    f'<a class="sloth-platform-pill" href="{primary_url}" target="_blank" rel="noopener noreferrer" '
+                    'style="text-decoration:none; color:#4F46E5; border-color:#C7D2FE; background:#EEF2FF;">İlana Git ↗</a>'
+                )
+            else:
+                no_detail_badge = (
+                    '<span class="sloth-platform-pill" style="background:#FFFBEB; color:#92400E; border-color:#FDE68A;">'
+                    'Detay Yok (Başlıktan)</span>'
+                    if not has_desc
+                    else ""
+                )
+                badges_html = (
+                    f'<span class="sloth-star-score">★ {score}/100</span>'
+                    f'<span class="sloth-badge-pos">✓ {top_pos}</span>'
+                    f'<span class="sloth-badge-neg">✕ {top_neg}</span>'
+                    f"{no_detail_badge}"
+                )
 
             st.markdown(
                 f"""
                 <div>
                     <a class="sloth-title-link" href="{primary_url}" target="_blank" rel="noopener noreferrer">{title} ↗</a>
                     <div class="sloth-subtitle">{meta_line}</div>
-                    <div>
-                        <span class="sloth-star-score">★ {score}/100</span>
-                        <span class="sloth-badge-pos">✓ {top_pos}</span>
-                        <span class="sloth-badge-neg">✕ {top_neg}</span>
-                    </div>
+                    <div>{badges_html}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
         with col_right:
-            st.markdown(
-                f"""
-                <div class="sloth-score-box">
-                    <span class="sloth-score-num">{score}</span>
-                    <span class="sloth-score-denom">/ 100</span>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
             status = job.get("status", "NEW")
-            if status in ("NEW", "UNSCORED"):
+            if status == "PENDING_DETAIL":
+                st.markdown(
+                    """
+                    <div class="sloth-score-box">
+                        <span class="sloth-score-num" style="font-size:1.35rem; color:#6B7280;">—</span>
+                        <span class="sloth-score-denom">Detay Bekliyor</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    f"""
+                    <div class="sloth-score-box">
+                        <span class="sloth-score-num">{score}</span>
+                        <span class="sloth-score-denom">/ 100</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+            if status in ("NEW", "UNSCORED", "PENDING_DETAIL"):
                 b1, b2 = st.columns(2, gap="small")
                 with b1:
                     if st.button("Reddet", key=f"rej_{job_id}", type="secondary", use_container_width=True):
@@ -540,7 +573,7 @@ def main() -> None:
         with f1:
             status_label = st.segmented_control(
                 "Durum",
-                options=["Yeni İlanlar", "Başvurulanlar", "Başvurulmayan"],
+                options=["Yeni İlanlar", "Başvurulanlar", "Başvurulmayan", "Detay Bekleyen"],
                 default="Yeni İlanlar",
                 label_visibility="collapsed",
             )
@@ -576,6 +609,7 @@ def main() -> None:
         "Yeni İlanlar": "NEW",
         "Başvurulanlar": "APPLIED",
         "Başvurulmayan": "REJECTED",
+        "Detay Bekleyen": "PENDING_DETAIL",
     }
     score_map = {
         "45+ Önerilen": 45,
@@ -585,7 +619,7 @@ def main() -> None:
 
     selected_status = status_map.get(status_label or "Yeni İlanlar", "NEW")
     selected_min_score = score_map.get(score_label or "45+ Önerilen", 45)
-    if selected_status in ("APPLIED", "REJECTED"):
+    if selected_status in ("APPLIED", "REJECTED", "PENDING_DETAIL"):
         selected_min_score = 0
     selected_source = source_label or "Tümü"
 
@@ -598,12 +632,17 @@ def main() -> None:
     )
 
     # Result counter & inline metrics
+    pending_metric = (
+        f" • Detay Bekleyen: {metrics['pending_detail_count']}"
+        if metrics.get("pending_detail_count", 0) > 0
+        else ""
+    )
     st.markdown(
         f"""
         <div class="sloth-header-row">
             <div class="sloth-result-counter">İstanbul Staj İlanları • {len(jobs)} Sonuç</div>
             <div class="sloth-metrics-inline">
-                Yeni: {metrics['new_count']} • 70+ Uyum: {metrics['high_match_count']} • Başvurulan: {metrics['applied_count']} • Başvurulmayan: {metrics['unapplied_count']} • Reddedilen: {metrics['company_rejected_count']}
+                Yeni: {metrics['new_count']} • 70+ Uyum: {metrics['high_match_count']} • Başvurulan: {metrics['applied_count']} • Başvurulmayan: {metrics['unapplied_count']} • Reddedilen: {metrics['company_rejected_count']}{pending_metric}
             </div>
         </div>
         """,
